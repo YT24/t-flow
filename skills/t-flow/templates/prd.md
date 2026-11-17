@@ -10,7 +10,9 @@ change-id、上游澄清纪要、确认的目标与范围：
 
 | 需求 | 验收编号 | 前置条件与操作 | 预期结果 | 验证方式 |
 |---|---|---|---|---|
-| REQ-01 | AC-01-1 | | | static / unit / integration / e2e / manual / build |
+| REQ-01 | AC-01-1 | | | static / unit（仅后端） / integration / e2e / manual / build |
+
+前端不设单元测试或组件测试要求；使用构建/静态检查及必要的页面、交互验收。真实交互必须实际验证，不能以构建成功代替。
 
 验收编号必须在 verify/test-results.json 的 acceptance 中逐条列出，需求覆盖不能替代验收项覆盖。
 手工项也是验收标准；未执行写 not_run，不能因缺环境自动改为可选。

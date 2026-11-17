@@ -763,3 +763,127 @@ test('sensitive repair output is blocked and never persisted or printed',t=>{
  const r=f.run('fix','T-01','--repair','tools/repair.sh',...fixedAssertion);assert.equal(r.code,1);assert.match(r.out,/SECRET_OUTPUT_BLOCKED/);assert.doesNotMatch(r.out,/supersecret/);
  const state=f.read('.t-flow/runs/t-flow/test/state.json');assert.equal(state.validation['execute:T-01'].status,'failed');assert.doesNotMatch(JSON.stringify(state),/supersecret/);
 });
+
+function scopeTool(f,name){
+ f.put('bin/'+name,'#!/bin/sh\necho run >> executions\necho PASS\n');fs.chmodSync(path.join(f.root,'bin',name),0o755);return path.join(f.root,'bin',name);
+}
+for(const [tool,args] of [
+ ['pytest',['-q']],['pytest',['--ignore','tests/integration.py']],['pytest',['-k','not integration']],
+ ['mvn',['test','-Dtest=!*MysqlIntegrationTest,!SlowTest']],['mvn',['-pl','crm-biz','-am','test']],['mvn',['package']],
+ ['gradle',['test']],['vitest',['run']],['jest',[]],['go',['test','./...']]
+])test('test scope rejects unfiltered or exclusion-only '+tool+' '+args.join(' '),t=>{
+ const f=liteFixture(t),exe=scopeTool(f,tool);const r=f.run('run','T-01','--',exe,...args);
+ assert.equal(r.code,1);assert.match(r.out,/无定向范围/);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});
+for(const [tool,args] of [
+ ['pytest',['tests/test_assistant.py','-q']],['pytest',['-k','test_required_field']],
+ ['mvn',['test','-Dtest=AssistantConfigTest#requiredFields']],['mvn',['test','-Dtest=AssistantConfigTest,!SlowTest']],
+ ['gradle',['test','--tests','AssistantConfigTest']],['vitest',['run','src/assistant.test.ts']],['jest',['-t','required field']],
+ ['mvn',['package','-DskipTests']],['pytest',['--collect-only','-q']],['go',['test','./assistant','-run','TestRequiredFields']]
+])test('test scope permits targeted selection or inspection '+tool+' '+args.join(' '),t=>{
+ const f=liteFixture(t);f.ok('run','T-01','--',scopeTool(f,tool),...args);assert.ok(fs.existsSync(path.join(f.root,'executions')));
+});
+
+test('test scope requires one-use confirmation for the exact full command and inputs',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest'),args=['run','T-01','--full','需要覆盖共享调度器全部分支','--',exe,'-q'];
+ const before=f.read('.t-flow/runs/t-flow/test/state.json');assert.match(f.ok(...args).out,/FULL_TEST_APPROVAL_REQUIRED/);
+ assert.equal(fs.existsSync(path.join(f.root,'executions')),false);f.ok('approve','full-test','确认本次全量');f.ok(...args);
+ assert.equal(fs.readFileSync(path.join(f.root,'executions'),'utf8').trim(),'run');
+ assert.match(f.ok(...args).out,/FULL_TEST_APPROVAL_REQUIRED/);assert.equal(fs.readFileSync(path.join(f.root,'executions'),'utf8').trim(),'run');
+ const after=f.read('.t-flow/runs/t-flow/test/state.json');assert.equal(after.currentNode,before.currentNode);assert.deepEqual(after.approvals,before.approvals);
+ for(const dir of ['logs','evidence'])assert.equal(fs.existsSync(path.join(f.root,'docs/t-flow/change/test',dir)),false);
+});
+
+test('test scope invalidates full permission after source or command changes',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest'),base=['run','T-01','--full','共享核心受影响','--',exe];
+ f.ok(...base);f.ok('approve','full-test','确认');f.put('src/a.js','new source');assert.match(f.ok(...base).out,/FULL_TEST_APPROVAL_REQUIRED/);
+ assert.equal(fs.existsSync(path.join(f.root,'executions')),false);f.ok('approve','full-test','确认新输入');assert.match(f.ok(...base,'-q').out,/FULL_TEST_APPROVAL_REQUIRED/);
+});
+
+test('test scope detects unfiltered tests inside shell commands and scripts',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest');f.put('tools/tests.sh',JSON.stringify(exe)+' -q\n');
+ for(const args of [['bash','tools/tests.sh'],['bash','-c',JSON.stringify(exe)+' -q | tail -4'],['bash','-c',JSON.stringify(exe)+' -q && echo done']]){
+  const r=f.run('run','T-01','--',...args);assert.equal(r.code,1);assert.match(r.out,/无定向范围/);
+ }
+ assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});
+
+function partialScopeFixture(t){
+ const f=fixture(t);f.ok('init','test','--lite','local correction');f.doc('prd.md','REQ-01 AC-01-1 first behavior\nREQ-01 AC-01-2 second behavior');f.ok('approve','specify','confirmed');f.ok('advance');
+ f.doc('plan.md','AC-01-1 -> a; AC-01-2 -> b');f.put('src/a.js','old-a');f.put('src/b.js','old-b');
+ f.doc('plan/tasks.json',[{id:'T-01',title:'two related capabilities',dependsOn:[],modules:['src'],acceptance:['AC-01-1','AC-01-2'],status:'pending'}]);f.ok('advance');f.pass();f.ok('advance');
+ for(const [ac,file,id] of [['AC-01-1','src/a.js','REQ-01-a'],['AC-01-2','src/b.js','REQ-01-b']])f.ok('run',id,'--ac',ac,'--input',file,'--',process.execPath,'-e','console.log("PASS")');
+ f.doc('test-report.md','two results passed');f.doc('verify/test-results.json',{changeId:'test',tests:[{id:'REQ-01-a',required:true,status:'passed',acceptance:['AC-01-1']},{id:'REQ-01-b',required:true,status:'passed',acceptance:['AC-01-2']}]});f.ok('check');return f;
+}
+
+test('test scope quick fix retests only affected AC and reuses unrelated valid results',t=>{
+ const f=partialScopeFixture(t),sp='.t-flow/runs/t-flow/test/state.json',before=f.read(sp);
+ assert.equal(before.validation['verify:REQ-01-a'].inputs['src/b.js'],undefined);assert.equal(before.validation['verify:REQ-01-a'].inputs.src,undefined);
+ f.put('tools/repair.sh',"printf 'fixed-a' > src/a.js\n");f.ok('fix','T-01','--ac','AC-01-1','--input','src/a.js','--repair','tools/repair.sh','--',process.execPath,'-e','require("assert").equal(require("fs").readFileSync("src/a.js","utf8"),"fixed-a");console.log("PASS")');
+ const after=f.read(sp);assert.deepEqual(after.validation['verify:REQ-01-b'],before.validation['verify:REQ-01-b']);assert.deepEqual(after.approvals,before.approvals);f.ok('check');
+ assert.deepEqual(after.validation['verify:REQ-01-a'].acceptance,['AC-01-1']);
+});
+
+test('test scope missing coverage requests only missing AC instead of a whole task rerun',t=>{
+ const f=partialScopeFixture(t),sp='.t-flow/runs/t-flow/test/state.json',state=f.read(sp);delete state.validation['verify:REQ-01-b'];f.put(sp,state);
+ f.put('tools/repair.sh',"printf 'fixed-a' > src/a.js\n");f.ok('fix','T-01','--ac','AC-01-1','--input','src/a.js','--repair','tools/repair.sh','--',process.execPath,'-e','console.log("PASS")');
+ const r=f.run('check');assert.equal(r.code,1);assert.match(r.out,/仅补测: AC-01-2/);
+});
+
+test('test scope verify binds only related task implementation modules',t=>{
+ const f=fixture(t);f.ok('init','test','--lite','small fixes');f.doc('prd.md','REQ-01 AC-01-1 a\nREQ-02 AC-02-1 b');f.ok('approve','specify','confirmed');f.ok('advance');
+ f.doc('plan.md','two independent tests');f.put('src/a.js','a');f.put('src/b.js','b');f.doc('plan/tasks.json',[1,2].map(i=>({id:'T-0'+i,title:'task',dependsOn:[],modules:['src/'+(i===1?'a':'b')+'.js'],acceptance:[i===1?'AC-01-1':'AC-02-1'],status:'pending'})));f.ok('advance');
+ for(const id of ['T-01','T-02']){f.ok('run',id,'--',process.execPath,'-e','console.log("PASS")');f.ok('task',id,'done');}f.ok('advance');f.ok('run','REQ-01','--',process.execPath,'-e','console.log("PASS")');
+ const r=f.read('.t-flow/runs/t-flow/test/state.json').validation['verify:REQ-01'];assert.ok(r.inputs['src/a.js']);assert.equal(r.inputs['src/b.js'],undefined);
+});
+
+test('test scope full request prevents a quick-fix repair from running before approval',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest');f.put('tools/repair.sh',"printf 'changed' > src/a.js\n");
+ const args=['fix','T-01','--repair','tools/repair.sh','--full','需全模块兼容回归','--',exe,'-q'];
+ assert.match(f.ok(...args).out,/FULL_TEST_APPROVAL_REQUIRED/);assert.equal(fs.readFileSync(path.join(f.root,'src/a.js'),'utf8'),'source');
+ assert.equal(fs.existsSync(path.join(f.root,'executions')),false);f.ok('approve','full-test','确认本次全量');f.ok(...args);assert.equal(fs.readFileSync(path.join(f.root,'src/a.js'),'utf8'),'changed');
+});
+
+test('test scope does not let another command selection hide an unfiltered shell command',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest');
+ const r=f.run('run','T-01','--','bash','-c',JSON.stringify(exe)+' -q && echo tests/test_selected.py');assert.equal(r.code,1);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});
+
+test('test scope checks npm scripts with forwarded selectors and pipelines',t=>{
+ const f=liteFixture(t),pytest=scopeTool(f,'pytest'),npm=scopeTool(f,'npm');f.put('package.json',JSON.stringify({scripts:{test:JSON.stringify(pytest)+' -q'}}));
+ assert.equal(f.run('run','T-01','--',npm,'test').code,1);f.ok('run','T-01','--',npm,'test','--','tests/test_selected.py');
+ f.put('package.json',JSON.stringify({scripts:{test:JSON.stringify(pytest)+' -q && echo done'}}));assert.equal(f.run('run','T-01','--',npm,'test','--','tests/test_selected.py').code,1);
+});
+
+test('test scope blocks broad tests hidden inside a repair script',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest');f.put('tools/repair.sh',JSON.stringify(exe)+' -q\n');
+ const r=f.run('fix','T-01','--repair','tools/repair.sh','--',process.execPath,'-e','console.log("PASS")');assert.equal(r.code,1);assert.match(r.out,/修复脚本包含无范围测试/);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});
+
+test('test scope rechecks a test wrapper after its repair expands test discovery',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest');f.put('tools/check.sh',JSON.stringify(exe)+' tests/test_one.py\n');
+ f.put('tools/repair.sh',"printf '%s\\n' '"+JSON.stringify(exe)+" -q' > tools/check.sh\n");
+ const r=f.run('fix','T-01','--repair','tools/repair.sh','--','bash','tools/check.sh');assert.equal(r.code,1);assert.match(r.out,/测试命令范围扩大/);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});
+
+test('test scope excludes wildcard name patterns from targeted selection',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'jest');assert.equal(f.run('run','T-01','--',exe,'-t','.*').code,1);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});
+
+test('test scope cached successes do not override a newer failed partial check',t=>{
+ const f=partialScopeFixture(t);f.ok('reopen','execute');
+ assert.equal(f.run('run','T-01','--ac','AC-01-1','--input','src/a.js','--',process.execPath,'-e','process.exit(1)').code,1);
+ assert.equal(f.run('task','T-01','done').code,1);assert.equal(f.run('advance').code,1);
+});
+
+test('test scope handles quoted Maven exclusions as shown in shell invocations',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'mvn');
+ const r=f.run('run','T-01','--','bash','-c',JSON.stringify(exe)+" -pl crm-biz -am '-Dtest=!*MysqlIntegrationTest,!AssistantSlowTest' test");
+ assert.equal(r.code,1);assert.match(r.out,/无定向范围/);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+ const r2=f.run('run','T-01','--','bash','-c',JSON.stringify(exe)+" -Dtest='!*MysqlIntegrationTest,!AssistantSlowTest' test");assert.equal(r2.code,1);
+});
+
+test('test scope ignores apparent selectors in shell comments',t=>{
+ const f=liteFixture(t),exe=scopeTool(f,'pytest');
+ const r=f.run('run','T-01','--','bash','-c',JSON.stringify(exe)+' -q # tests/test_required.py');assert.equal(r.code,1);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});

@@ -148,12 +148,76 @@ function inputHash(rel){
  }
  visit(rel);return sha(JSON.stringify(entries));
 }
-function validationRoots(s,task,extraInputs=[]){
- const modules=task?task.modules:tasks().flatMap(t=>t.modules);
+function validationRoots(s,task,extraInputs=[],acceptance=[]){
+ const all=tasks(),related=task?[task]:all.filter(t=>t.acceptance.some(ac=>acceptance.includes(ac)));
+ if(!related.length)related.push(...all.filter(t=>extraInputs.some(p=>t.modules.some(m=>p===m||p.startsWith(m.replace(/\/$/,'')+'/')))));
+ if(!related.length&&all.length===1)related.push(all[0]);
+ const modules=[...new Set(related.flatMap(t=>t.modules))];
+ const scoped=extraInputs.filter(p=>modules.some(m=>p===m||p.startsWith(m.replace(/\/$/,'')+'/')));
+ if(!related.length)throw Error('无法定位套件涉及的实现范围，请用 --ac 关联验收项或 --input 指定相关实现与测试；不得回退全仓');
  const end=nodes.findIndex(n=>n.id==='execute');
  const artifacts=nodes.slice(0,end).flatMap(files).map(p=>mapArt(s.changeId,p)).filter(p=>fs.existsSync(safe(p)));
  const manifests=['package.json','package-lock.json','pnpm-lock.yaml','yarn.lock','pom.xml','build.gradle','pyproject.toml','requirements.txt'];
- return [...new Set([...modules,...extraInputs,...artifacts,...manifests])].sort();
+ return [...new Set([...(scoped.length&&(!task||task.acceptance.some(ac=>!acceptance.includes(ac)))?scoped:modules),...extraInputs,...artifacts,...manifests])].sort();
+}
+// 常见测试入口的无范围命令须确认；排除项和降噪参数不构成定向范围。
+function shellCommands(source){
+ const commands=[];let words=[],word='',quote=null;
+ const flush=()=>{if(word){words.push(word);word='';}};
+ const finish=()=>{flush();if(words.length)commands.push(words);words=[];};
+ for(let i=0;i<source.length;i++){
+  const c=source[i];
+  if(c==='\\'&&quote!=="'"&&i+1<source.length){word+=source[++i];continue;}
+  if(quote){if(c===quote)quote=null;else word+=c;continue;}
+  if(c==="'"||c==='"'){quote=c;continue;}
+  if(c==='#'&&!word){while(i<source.length&&source[i]!=='\n')i++;finish();continue;}
+  if(/[;&|\n]/.test(c)){finish();continue;}
+  if(/\s/.test(c))flush();else word+=c;
+ }
+ finish();return commands;
+}
+function broadTestCommand(args,seen=new Set()){
+ const executable=path.basename(args[0]||'').replace(/\.(?:exe|cmd|bat)$/i,''),positive=v=>!!v&&!/^(?:!|\^?(?:\.\*|\.\+)\$?$|not\b|\*|\^\(\?!|\.\.?\/?$|\.\/\.\.\.)/i.test(v);
+ if(executable.endsWith('.sh')&&!seen.has(args[0])){try{seen.add(args[0]);return shellCommands(read(args[0])).filter(a=>!a[0]?.startsWith('#')).some(a=>broadTestCommand(a,seen));}catch{}}
+ if(['bash','sh','zsh'].includes(executable)){
+  const inline=args.indexOf('-c');if(inline>=0)return shellCommands(args[inline+1]||'').some(a=>broadTestCommand(a,seen));
+  const script=args.slice(1).find(a=>!a.startsWith('-'));if(script&&!seen.has(script)){try{const f=safe(script);if(fs.statSync(f).isFile()){seen.add(script);return shellCommands(read(script)).filter(a=>!a[0]?.startsWith('#')).some(a=>broadTestCommand(a,seen));}}catch{}}
+ }
+ const index=args.findIndex(v=>/^pytest(?:\.exe)?$/.test(path.basename(v))),runner=index>=0?'pytest':executable;
+ const options=index>=0?args.slice(index+1):args.slice(1);
+ const selected=names=>options.some((v,i)=>names.some(name=>v===name?positive(options[i+1]):v.startsWith(name+'=')&&positive(v.slice(name.length+1))));
+ const excluded=new Set(['--ignore','--ignore-glob','--exclude','--exclude-pattern','--testPathIgnorePatterns']);
+ const file=options.some((v,i)=>!v.startsWith('-')&&!v.startsWith('!')&&!excluded.has(options[i-1])&&/\.(?:py|[cm]?[jt]sx?)(?:::[^\s]+)?$/.test(v));
+ if(runner==='pytest'&&options.includes('--collect-only'))return false;
+ if(runner==='pytest'||(/^python[\d.]*$/.test(runner)&&options.some((v,i)=>v==='-m'&&options[i+1]==='pytest')))return !(file||selected(['-k']));
+ if(['mvn','mvnw'].includes(runner)&&options.some(v=>['test','verify','integration-test','package','install','deploy'].includes(v))){
+  if(options.some(v=>/^-D(?:skipTests|maven\.test\.skip)(?:=true)?$/.test(v)))return false;
+  const selectors=options.filter(v=>/^-D(?:test|it\.test)=/.test(v)).flatMap(v=>v.slice(v.indexOf('=')+1).split(','));
+  return !selectors.some(positive);
+ }
+ if(['gradle','gradlew'].includes(runner)&&options.some(v=>/^(?:.*:)?(?:test|check|build)$/.test(v)))return !options.some((v,i)=>v==='-x'&&options[i+1]==='test')&&!selected(['--tests']);
+ if(['jest','vitest'].includes(runner)&&options.some(v=>['--listTests','list'].includes(v)))return false;
+ if(['jest','vitest'].includes(runner))return !(file||selected(['-t','--testNamePattern','--related','--findRelatedTests']));
+ if(runner==='node'&&options.includes('--test'))return !(file||selected(['--test-name-pattern']));
+ if(['npm','pnpm','yarn','npx'].includes(runner)){
+  const tool=options.findIndex(v=>['jest','vitest'].includes(v));if(tool>=0)return broadTestCommand(options.slice(tool),seen);
+  const i=options.findIndex(v=>/^test(?::|$)/.test(v));if(i>=0){
+   try{const script=json('package.json').scripts?.[options[i]];if(script&&!seen.has(script)){seen.add(script);const forwarded=options.slice(i+1).filter(v=>v!=='--');return shellCommands(script+' '+forwarded.map(shellQuote).join(' ')).some(a=>broadTestCommand(a,seen));}}catch{}
+   return !(file||selected(['-t','--testNamePattern','--test-name-pattern']));
+  }
+ }
+ if(runner==='go'&&options.includes('test'))return !selected(['-run'])&&!options.some(v=>/\.go$/.test(v));
+ return false;
+}
+function allowTestScope(s,flags,command,fullReason,inputs){
+ if(fullReason!==null&&!fullReason.trim())throw Error('--full 须说明具体全量原因');
+ if(!fullReason&&!broadTestCommand(command))return true;
+ if(!fullReason)throw Error('检测到无定向范围的测试命令；请指定文件/类/用例。确需全量时加 --full <原因>，先等待用户确认');
+ assertNoSecrets('全量测试原因',fullReason);
+ const signature=sha(JSON.stringify({kind:cmd,id:arg,flags,command,inputs,stage:s.currentNode,contract:fingerprint(s,s.currentNode)}));
+ if(s.fullTest?.signature===signature&&s.fullTest.quote){delete s.fullTest;save(s);return true;}
+ s.fullTest={signature,reason:fullReason,command,stage:s.currentNode};save(s);
+ console.log('FULL_TEST_APPROVAL_REQUIRED: '+arg+'：'+fullReason+'\nCOMMAND: '+command.map(shellQuote).join(' ')+'\n等待用户确认后 approve full-test <用户原文>，再重试同一命令');return false;
 }
 function inputSnapshot(roots){return Object.fromEntries(roots.map(p=>[p,fs.existsSync(safe(p))?inputHash(p):null]));}
 function validateRun(result){
@@ -162,23 +226,30 @@ function validateRun(result){
  try{if(!isDeepStrictEqual(result.inputs,inputSnapshot(Object.keys(result.inputs))))throw Error('changed');}
  catch{throw Error('验证输入已变化或缺失，请重测 '+result.id);}
 }
-function validateTaskRun(s,id){validateRun(s.validation?.['execute:'+id]);}
+function validateTaskRun(s,id){
+ if(Object.values(s.validation||{}).some(r=>r.node==='execute'&&r.id===id&&r.status!=='passed'))throw Error('任务 '+id+' 最新验证未通过，仅重测失败范围后再完成');
+ try{validateRun(s.validation?.['execute:'+id]);return;}catch{}
+ const task=tasks().find(t=>t.id===id),covered=new Set();
+ for(const r of Object.values(s.validation||{})){try{validateRun(r);for(const ac of r.acceptance||[])covered.add(ac);}catch{}}
+ const missing=task.acceptance.filter(ac=>!covered.has(ac));
+ if(missing.length)throw Error('任务 '+id+' 缺少最新通过的验证结果，验证输入已变化或未测；仅补测: '+missing.join(', '));
+}
 function validateDeliveryRuns(s,r){
  const results=Object.values(s.validation||{});
  for(const result of results)if(result.status!=='passed')throw Error('最新验证未通过 '+result.id+'，请在 '+result.node+' 重测');
  for(const t of r.tests.filter(t=>t.required&&t.status==='passed')){
-  const matching=results.filter(result=>result.id===t.id||(t.acceptance?.length&&t.acceptance.every(ac=>result.acceptance?.includes(ac))));
+  const matching=results.filter(result=>(result.id===t.id&&(!t.acceptance?.length||t.acceptance.every(ac=>result.acceptance?.includes(ac))))||(t.acceptance?.length&&t.acceptance.every(ac=>result.acceptance?.includes(ac))));
   if(!matching.length)throw Error('用例缺少实际验证结果 '+t.id+'，请 run 执行');
   let valid=false;for(const result of matching){try{validateRun(result);valid=true;break;}catch{}}
   if(!valid)throw Error('用例验证结果已失效 '+t.id+'，请重测');
  }
 }
-function updateFixResults(s,task,passed){
+function updateFixResults(s,task,passed,acceptance=task.acceptance){
  const rp=docDir()+'/'+TEST_RESULTS_PATH,report=docDir()+'/test-report.md';
  if(!fs.existsSync(safe(rp)))return;
  const r=json(rp);let changed=false;
  if(r.changeId!==s.changeId||!Array.isArray(r.tests))throw Error('缺少本次测试结果');
- for(const t of r.tests)if(t.id===task.id||(t.acceptance?.length&&t.acceptance.every(ac=>task.acceptance.includes(ac)))){
+ for(const t of r.tests)if((t.id===task.id&&(!t.acceptance?.length||t.acceptance.every(ac=>acceptance.includes(ac))))||(t.acceptance?.length&&t.acceptance.every(ac=>acceptance.includes(ac)))){
   const status=passed?'passed':'failed',reason=passed?undefined:'快速修复验证失败';
   if(t.status!==status||t.reason!==reason)changed=true;
   t.status=status;if(passed)delete t.reason;else t.reason=reason;
@@ -621,8 +692,8 @@ try{
  }
  if(['init','use','resume'].includes(cmd)&&CLI_CHANGE&&CLI_CHANGE!==arg)throw Error('--change 与目标 change 不一致');
  if(fs.existsSync(LEGACY_STATE)&&!['help','migrate','doctor','changes','list'].includes(cmd))throw Error('检测到旧布局，请先运行 migrate 迁移 current');
- if(cmd==='help'){console.log(`yt.mjs [--change <id>] init <change-id> [--lite <理由>] | context [<任务id>] | promote <原因> | use <change-id> | resume <change-id> | changes [--json] | status [--all] [--json] | approve <node> [用户确认原文] | decide [用户决策原文] | skip <node> <原因> | check | advance | task <id> <status> | run <id> [--input <路径>]... [--expect <正则>]... [--reject <正则>]... [--min-output <字符数>] [--timeout <秒>] [--force] -- <命令> | fix <任务id> [--repair <项目内 Bash 脚本>] [验证参数] -- <测试命令> | ensure-skills | ui-routing | ui-use <Skill名> | handoff | doctor | reopen <node> | migrate | archive
-fix 在 execute/verify/archive 共用 change 锁执行修复脚本和验证，只更新结果，不推进阶段或修改审批；脚本不得改写工作流文档或状态，范围变化须回到对应阶段确认。\n状态输出：run/task/approve/advance 等默认只打印紧凑 STATE 摘要；status --json 输出单个 change 的完整状态，status --all --json 输出全部 change 摘要。
+ if(cmd==='help'){console.log(`yt.mjs [--change <id>] init <change-id> [--lite <理由>] | context [<任务id>] | promote <原因> | use <change-id> | resume <change-id> | changes [--json] | status [--all] [--json] | approve <node> [用户确认原文] | decide [用户决策原文] | skip <node> <原因> | check | advance | task <id> <status> | run <id> [--ac <验收项>] [--full <原因>] [--input <路径>]... [--expect <正则>]... [--reject <正则>]... [--min-output <字符数>] [--timeout <秒>] [--force] -- <命令> | fix <任务id> [--repair <项目内 Bash 脚本>] [--ac <受影响验收项>] [--full <原因>] [验证参数] -- <测试命令> | ensure-skills | ui-routing | ui-use <Skill名> | handoff | doctor | reopen <node> | migrate | archive
+fix 在 execute/verify/archive 共用 change 锁执行修复脚本和验证，只更新结果，不推进阶段或修改审批；脚本不得改写工作流文档或状态，范围变化须回到对应阶段确认。\n测试范围：默认定向文件/测试类/用例；无范围常见测试命令会阻断。确需全量先 --full <原因> 提交请求，等待用户确认后 approve full-test <原文> 再重试；授权绑定当前输入和命令且一次一用。verify 只绑定关联任务，局部 fix 使用 --ac 选择受影响部分。\n状态输出：run/task/approve/advance 等默认只打印紧凑 STATE 摘要；status --json 输出单个 change 的完整状态，status --all --json 输出全部 change 摘要。
 确认节点: ${APPROVAL_NODES.join('/')}（产物变化后确认自动失效；确认/决策原文可经 stdin 传入）。可跳过节点（协议声明）: ${nodes.filter(n=>n.skippable).map(n=>n.id).join('/')||'无'}；skip design 仅提出原因；收到用户确认后 approve skip-design <用户原文> 才进入下一节点；skip ui 记录原因后跳过，reopen 前序节点会清除其后的跳过记录。
 run 只在 execute/verify 可用，execute id 须为任务 id，modules 与 --input 指定的路径在执行时须存在。用 run 执行最终验证并记录最新结果，普通 Shell 用于调试。
 验证仅输出结果摘要，不生成日志或证据文件；最新结果与输入指纹保存在现有 state.json；task done 须有最新通过结果，不需要证据参数，测试报告只保留真实结果。
@@ -723,7 +794,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
    for(const id of s.completedNodes||[]){if(nodes.some(n=>n.id===id))s.completedHashes[id]=fingerprint(s,id);}
    for(const id of Object.keys(s.approvals||{})){if(nodes.some(n=>n.id===id))s.approvals[id].fingerprint=fingerprint(s,id);}
   }
-  if(s.currentNode){delete s.pendingSkip;retainFutureArtifacts(s);}
+  if(s.currentNode){delete s.pendingSkip;delete s.fullTest;retainFutureArtifacts(s);}
   save(s,'migrate');print(s);
  }else{
   const s=state();
@@ -742,7 +813,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
    if(s.profile!=='lite'||!s.currentNode)throw Error('仅未归档轻量变更可升级');
    if(!arg?.trim())throw Error('promote 需要范围升级原因');
    s.profile='full';configureProfile(s);s.currentNode=nodes[0].id;
-   s.completedNodes=[];s.completedHashes={};s.approvals={};s.skipped={};delete s.pendingSkip;delete s.validation;retainFutureArtifacts(s);
+   s.completedNodes=[];s.completedHashes={};s.approvals={};s.skipped={};delete s.pendingSkip;delete s.fullTest;delete s.validation;retainFutureArtifacts(s);
    save(s,'promote '+arg);print(s);
   }
   else if(cmd==='reopen'){
@@ -754,12 +825,15 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     if(failed){s.verifyFailures=(s.verifyFailures||0)+1;if(s.verifyFailures>MAX_VERIFY_FAILURES){save(s,'verify-loop-blocked');throw Error('验证-修复循环已达 '+MAX_VERIFY_FAILURES+' 次：停止自动重试，向用户展示失败历史并等待方向选择（继续修复/调整需求/停止），用户决策后用 decide <用户决策原文> 解除');}}
    }
    if(i<=nodes.findIndex(n=>n.id==='ui'))delete s.uiSkill;
-   s.currentNode=arg;s.completedNodes=s.completedNodes.filter(id=>nodes.findIndex(n=>n.id===id)<i);for(const n of nodes.slice(i)){delete s.approvals[n.id];delete s.completedHashes[n.id];if(s.skipped)delete s.skipped[n.id];}delete s.pendingSkip;retainFutureArtifacts(s);save(s,'reopen '+arg);print(s);
+   s.currentNode=arg;s.completedNodes=s.completedNodes.filter(id=>nodes.findIndex(n=>n.id===id)<i);for(const n of nodes.slice(i)){delete s.approvals[n.id];delete s.completedHashes[n.id];if(s.skipped)delete s.skipped[n.id];}delete s.pendingSkip;delete s.fullTest;retainFutureArtifacts(s);save(s,'reopen '+arg);print(s);
   }else{
    drift(s);if(!s.currentNode)throw Error('变更已归档');
    if(cmd==='approve'){
     const quote=value??readStdin();
-    if(arg==='skip-design'){
+    if(arg==='full-test'){
+     if(!s.fullTest||!quote?.trim())throw Error('先提交带 --full <原因> 的具体测试命令，收到用户确认后记录原文');
+     s.fullTest.quote=quote.trim();save(s,'approve full-test');print(s);
+    }else if(arg==='skip-design'){
      if(s.currentNode!=='design'||!s.pendingSkip||!quote?.trim())throw Error('先 skip design <原因> 展示跳过理由，收到用户确认后 approve skip-design <用户原文>');
      if(s.pendingSkip.fingerprint!==fingerprint(s,'design'))throw Error('跳过 Design 的输入已变化，请重新提出原因并确认');
      (s.skipped=s.skipped||{}).design={reason:s.pendingSkip.reason,quote:quote.trim(),at:new Date().toISOString()};
@@ -793,9 +867,11 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     const rest=_argv.slice(2),sep=rest.indexOf('--');
     if(sep<0||sep===rest.length-1)throw Error('用法: run <id> [--input <路径>]... [--expect <正则>]... [--reject <正则>]... [--min-output <字符数>] [--timeout <秒>] [--force] -- <命令>');
     const flags=rest.slice(0,sep),cmdArgs=rest.slice(sep+1),extraInputs=[];
-    let timeoutMs=30*60*1000,expects=[],rejects=[],minOutput=0,repair=null;
+    let timeoutMs=30*60*1000,expects=[],rejects=[],minOutput=0,repair=null,fullReason=null;const requestedAC=[];
     for(let i=0;i<flags.length;i++){
      if(flags[i]==='--force')continue;
+     else if(flags[i]==='--full'&&flags[i+1])fullReason=flags[++i];
+     else if(flags[i]==='--ac'&&flags[i+1])requestedAC.push(flags[++i]);
      else if(fixing&&flags[i]==='--repair'&&flags[i+1])repair=flags[++i];
      else if(flags[i]==='--input'&&flags[i+1])extraInputs.push(flags[++i]);
      else if(flags[i]==='--expect'&&flags[i+1])expects.push(flags[++i]);
@@ -807,6 +883,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     const patterns=expects.map(pat=>{try{return new RegExp(pat,'m');}catch(e){throw Error('--expect 不是合法正则: '+pat+' ('+e.message+')');}});
     const rejectPatterns=rejects.map(pat=>{try{return new RegExp(pat,'m');}catch(e){throw Error('--reject 不是合法正则: '+pat+' ('+e.message+')');}});
     // Bash 包装的测试必须传播管道和中间命令的失败，嵌套 Bash 通过导出的 SHELLOPTS 继承。
+    const scopeCommand=[...cmdArgs];
     const bash=path.basename(cmdArgs[0])==='bash';
     if(bash)cmdArgs.splice(1,0,'-e','-o','pipefail');
     const runEnv=bash||repair?{...process.env,SHELLOPTS:[...new Set([...(process.env.SHELLOPTS||'').split(':').filter(Boolean),'errexit','pipefail'])].join(':')}:process.env;
@@ -816,10 +893,18 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     if((fixing||s.currentNode==='execute')&&!task)throw Error('未找到任务 '+arg);
     for(const p of [...extraInputs,...(task?.modules||[])])if(!(fixing&&repair)&&!fs.existsSync(safe(p)))throw Error('输入路径不存在 '+p);
     if(repair&&!fs.statSync(safe(repair)).isFile())throw Error('修复脚本必须是项目内真实文件');
-    const related=fixing?Object.entries(s.validation||{}).filter(([,r])=>r.node==='verify'&&r.acceptance?.length&&r.acceptance.every(ac=>task.acceptance.includes(ac))):[];
-    const keys=fixing?['execute:'+arg,...related.map(([key])=>key)]:[s.currentNode+':'+arg];
-    const roots=validationRoots(s,task,[...extraInputs,...related.flatMap(([,r])=>Object.keys(r.inputs||{})).filter(p=>fs.existsSync(safe(p)))]);
-    const acceptance=task?.acceptance||[...new Set((read(docDir()+'/prd.md').match(/\bAC-\d+-\d+\b/g)||[]).filter(ac=>(arg.match(/REQ-\d+/g)||[]).includes('REQ-'+ac.split('-')[1])))];
+    const prdAC=[...new Set(read(docDir()+'/prd.md').match(/\bAC-\d+-\d+\b/g)||[])];
+    if(requestedAC.some(ac=>!prdAC.includes(ac)||(task&&!task.acceptance.includes(ac))))throw Error('--ac 必须属于已确认 PRD 和当前任务');
+    let caseAC=[];if(!task&&fs.existsSync(safe(docDir()+'/'+TEST_RESULTS_PATH)))caseAC=json(docDir()+'/'+TEST_RESULTS_PATH).tests?.find(t=>t.id===arg)?.acceptance||[];
+    const acceptance=requestedAC.length?[...new Set(requestedAC)]:task?.acceptance||(caseAC.length?caseAC:prdAC.filter(ac=>(arg.match(/REQ-\d+/g)||[]).includes('REQ-'+ac.split('-')[1])));
+    const related=fixing?Object.entries(s.validation||{}).filter(([,r])=>r.node==='verify'&&r.acceptance?.length&&r.acceptance.every(ac=>acceptance.includes(ac))):[];
+    const partial=task&&requestedAC.length&&task.acceptance.some(ac=>!acceptance.includes(ac));
+    const taskKey='execute:'+arg+(partial?':'+sha(JSON.stringify([...acceptance].sort())).slice(0,12):'');
+    const priorParts=task&&!partial?Object.entries(s.validation||{}).filter(([key])=>key.startsWith('execute:'+arg+':')).map(([key])=>key):[];
+    const keys=fixing?[taskKey,...related.map(([key])=>key),...priorParts]:[s.currentNode==='execute'?taskKey:s.currentNode+':'+arg,...priorParts];
+    const roots=validationRoots(s,task,[...extraInputs,...related.flatMap(([,r])=>Object.keys(r.inputs||{})).filter(p=>fs.existsSync(safe(p)))],acceptance);
+    if(repair&&broadTestCommand(['bash',repair]))throw Error('修复脚本包含无范围测试；请将验证移到测试命令，并通过 --full <原因> 请求用户确认');
+    if(!allowTestScope(s,flags,scopeCommand,fullReason,inputSnapshot(roots)))process.exit(0);
     const protectedDocs=fixing?treeManifest(docDir()):null;
     for(const key of keys){const [node,id]=key.split(':');(s.validation=s.validation||{})[key]={id,node,status:'not_run',acceptance:s.validation?.[key]?.acceptance||acceptance,inputs:inputSnapshot(roots)};}
     save(s);
@@ -832,7 +917,8 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     const inputs=contractsValid?inputSnapshot(roots):s.validation[keys[0]].inputs;
     const inputsPresent=[...extraInputs,...(task?.modules||[])].every(p=>fs.existsSync(safe(p)));
     const remaining=timeoutMs-(Date.now()-started);
-    const r=repairPassed&&contractsValid&&inputsPresent&&remaining>0?spawnSync(cmdArgs[0],cmdArgs.slice(1),{cwd:root,env:runEnv,encoding:'utf8',timeout:remaining,maxBuffer:64*1024*1024}):{status:1};
+    const scopeValid=!!fullReason||!broadTestCommand(scopeCommand);
+    const r=repairPassed&&contractsValid&&inputsPresent&&scopeValid&&remaining>0?spawnSync(cmdArgs[0],cmdArgs.slice(1),{cwd:root,env:runEnv,encoding:'utf8',timeout:remaining,maxBuffer:64*1024*1024}):{status:1};
     const durationMs=Date.now()-started;
     const out=(r.stdout||'')+'\n'+(r.stderr||''),repairOut=(repaired?.stdout||'')+'\n'+(repaired?.stderr||''),outputSecrets=secretFindings(out+'\n'+repairOut);
     // 断言：退出码 0 且全部 --expect 模式命中、输出量达标，才算 passed。
@@ -841,12 +927,12 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     const bodyLen=out.trim().length;
     let inputsUnchanged=false;try{inputsUnchanged=isDeepStrictEqual(inputs,inputSnapshot(roots));}catch{}
     try{contractsValid=contractsUnchanged();}catch{contractsValid=false;}
-    const ok=repairPassed&&contractsValid&&inputsPresent&&r.status===0&&!r.error&&!unmet.length&&!rejected.length&&!outputSecrets.length&&bodyLen>=minOutput&&inputsUnchanged;
+    const ok=repairPassed&&contractsValid&&inputsPresent&&scopeValid&&r.status===0&&!r.error&&!unmet.length&&!rejected.length&&!outputSecrets.length&&bodyLen>=minOutput&&inputsUnchanged;
     for(const key of keys){const previous=s.validation[key];s.validation[key]={id:previous.id,node:previous.node,status:ok?'passed':'failed',acceptance:previous.acceptance,inputs,exitCode:r.status,at:new Date().toISOString()};}
-    if(fixing&&contractsValid&&['verify','archive'].includes(s.currentNode))updateFixResults(s,task,ok);
+    if(fixing&&contractsValid&&['verify','archive'].includes(s.currentNode))updateFixResults(s,task,ok,acceptance);
     save(s);
     if(!ok&&!outputSecrets.length){
-     const detail=[repaired?.error?.message,r.error?.message,!contractsValid?'修复改变了工作流文档或状态；停止快速修复，回到对应阶段重新确认':'',!inputsPresent?'修复后验证输入缺失，请检查任务实现范围':'',!inputsUnchanged?'验证期间输入发生变化，请重测':'',bodyLen<minOutput?'输出长度未达到要求':'',repairOut.trim(),out.trim()].filter(Boolean).join('\n');
+     const detail=[repaired?.error?.message,r.error?.message,!contractsValid?'修复改变了工作流文档或状态；停止快速修复，回到对应阶段重新确认':'',!scopeValid?'修复后测试命令范围扩大；请先申请全量确认':'',!inputsPresent?'修复后验证输入缺失，请检查任务实现范围':'',!inputsUnchanged?'验证期间输入发生变化，请重测':'',bodyLen<minOutput?'输出长度未达到要求':'',repairOut.trim(),out.trim()].filter(Boolean).join('\n');
      console.error('FAILURE_DETAIL:\n'+detail.slice(-4000));
     }
     if(outputSecrets.length)console.error('SECRET_OUTPUT_BLOCKED: 输出包含疑似凭证，仅显示规则名: '+outputSecrets.join(', '));
