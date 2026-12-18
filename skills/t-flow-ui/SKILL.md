@@ -38,7 +38,7 @@ prototypes: [docs/t-flow/change/<change-id>/prototypes/prototype.html]      # �
 - mode=new 的 files 可在 UI 阶段尚不存在，执行后必须存在；affected 和 prototypes 始终须存在。mode 非法或 change 缺 affected 会阻断。
 
 另外记录：所用 Skill、空/加载/错误/无权限/正常**五态**的覆盖情况、浏览器实测结论或未测原因。**五态是硬要求，不因所选 Skill 而豁免**。
-五态通过原型评审或必要的真实页面检查覆盖，不新增或执行前端单元测试、组件测试，不逐状态启动浏览器。只有必须真实浏览器操作的 AC 才进入 verify 的 E2E 流程；同一页面的相关 AC 共用一次浏览器会话批量验证。
+五态通过原型评审或必要的真实页面检查覆盖，不逐状态启动浏览器。只有必须真实浏览器操作的 AC 才进入 verify 的 E2E 流程；同一页面的相关 AC 共用一次浏览器会话批量验证。
 逐状态说明测试对象是原型还是实际页面，以及实际结果。静态截图不证明弹窗提交、树勾选保存、直接 URL 拒绝或后端授权；未执行的交互写未测，不能扩大“已实测”的结论。页面/路由/权限点须与已确认 PRD 一致，合并页面需同步需求并重新确认。
 
 **存量项目（mode: change）额外注意**：样式、主题或 design token 改动须列入 files 或 affected，并验证受影响界面。
@@ -49,4 +49,4 @@ prototypes: [docs/t-flow/change/<change-id>/prototypes/prototype.html]      # �
 逐条检查本阶段产物是否真实满足需求，并运行 yt.mjs check；不满足则留在当前阶段。check 通过后必须 stop：向用户展示原型，用确认卡片请用户点选（确认/需要修改），把点选文字作为确认原文用 yt.mjs approve ui 记录后才允许 advance；未收到确认不得进入下一阶段。以 skip 完成的节点不新增产物、无需原型确认，status 应已进入 design；已有历史原型保留，后续执行忽略其 UI scope 与样式检查。确认后 advance，仅按 NEXT/SKILL 输出继续。
 
 ### Red flags
-空文件、未经执行的测试、伪造用户确认、沿用失效测试结果均不能算完成。中断后从 status 和磁盘恢复，不重新初始化覆盖。
+空文件、未经执行的测试、伪造用户确认、沿用失效测试结果均不能算完成。中断后从 context 恢复，不重新初始化覆盖。

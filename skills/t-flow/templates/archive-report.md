@@ -3,7 +3,7 @@
 ## 交付与验收
 
 change-id、交付范围、需求与设计差异的处理记录：
-逐条 AC 的最终结论及 verify/test-results.json、test-report.md 链接：
+验收摘要与 verify/test-results.json、test-report.md 链接（不重复表格）：
 未测或失败项：
 必测未完成时不能写“全部验收条件达成”，不得以“手工项已列清单”代替实际通过结果。
 

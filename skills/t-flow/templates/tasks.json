@@ -3,12 +3,19 @@
     "id": "T-01",
     "title": "实现一个可验收能力",
     "dependsOn": [],
-    "modules": [
-      "src/实现文件的相对路径（规划时可待创建，run 时须存在）"
-    ],
-    "acceptance": [
-      "AC-01-1"
-    ],
-    "status": "pending"
+    "modules": ["src/example.js"],
+    "acceptance": ["AC-01-1"],
+    "level": "unit",
+    "status": "pending",
+    "suites": [
+      {
+        "id": "S-01",
+        "tasks": ["T-01"],
+        "acceptance": ["AC-01-1"],
+        "level": "unit",
+        "inputs": ["tests/example.test.js"],
+        "command": ["node", "--test", "tests/example.test.js"]
+      }
+    ]
   }
 ]

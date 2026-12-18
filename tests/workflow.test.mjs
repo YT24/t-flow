@@ -10,15 +10,22 @@ function fixture(t) {
  t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
  fs.cpSync(new URL('../skills',import.meta.url),path.join(base,'skills'),{recursive:true});
  const root=path.join(base,'project');fs.mkdirSync(root);
- const run=(...args)=>{const r=spawnSync(process.execPath,[path.join(base,'skills/t-flow/scripts/yt.mjs'),...args],{cwd:root,encoding:'utf8',env:{...process.env,TFLOW_RUN_ROOT:root}});return {code:r.status,out:r.stdout+r.stderr};};
+ const env={...process.env,TFLOW_RUN_ROOT:root};
+ const run=(...args)=>{
+  // End Node's own option parsing before passing -k, -t or -q to the test double.
+  const command=args.indexOf('--')+1;
+  if(command && env.NODE_OPTIONS==='--require ./bin/marker.cjs' &&
+    args[command]?.startsWith(path.join(root,'bin').replaceAll('\\','/')+'/') && args[command+1]?.startsWith('-'))
+   args.splice(command+1,0,'--');
+  const r=spawnSync(process.execPath,[path.join(base,'skills/t-flow/scripts/yt.mjs'),...args],{cwd:root,encoding:'utf8',env});return {code:r.status,out:r.stdout+r.stderr};};
  const ok=(...args)=>{const r=run(...args);assert.equal(r.code,0,r.out);return r;};
  const put=(p,v)=>{fs.mkdirSync(path.dirname(path.join(root,p)),{recursive:true});fs.writeFileSync(path.join(root,p),typeof v==='string'?v:JSON.stringify(v));};
  const doc=(p,v,cid='test')=>put(`docs/t-flow/change/${cid}/`+p,v);
  const read=p=>JSON.parse(fs.readFileSync(path.join(root,p)));
- const setup=(prd='REQ-01 behavior')=>{ok('init','test');doc('clarify-log.md','scope');ok('approve','clarify','confirmed');ok('advance');for(const p of ['prd.md','spec-delta.md'])doc(p,p==='prd.md'?prd:'content');ok('approve','specify','confirmed');ok('advance');doc('adr.md','content');ok('approve','adr','confirmed');ok('advance');ok('skip','ui','no UI');ok('skip','design','small');ok('approve','skip-design','用户确认跳过设计');doc('plan.md','plan');put('src/a.js','export const a=1;');doc('plan/tasks.json',[{id:'T-01',title:'task',dependsOn:[],modules:['src'],acceptance:['works'],status:'pending'}]);ok('advance');};
+ const setup=(prd='REQ-01 AC-01-1 behavior')=>{ok('init','test');doc('clarify-log.md','scope');ok('approve','clarify','confirmed');ok('advance');for(const p of ['prd.md','spec-delta.md'])doc(p,p==='prd.md'?prd:'content');ok('approve','specify','confirmed');ok('advance');doc('adr.md','content');ok('approve','adr','confirmed');ok('advance');ok('skip','ui','no UI');ok('skip','design','small');ok('approve','skip-design','用户确认跳过设计');doc('plan.md','plan');put('src/a.js','export const a=1;');doc('plan/tasks.json',[{id:'T-01',title:'task',dependsOn:[],modules:['src'],level:'unit',acceptance:prd.match(/AC-\d+-\d+/g),status:'pending'}]);ok('advance');};
  const pass=()=>{ok('run','T-01','--expect','PASS','--',process.execPath,'-e','console.log("PASS")');ok('task','T-01','done');};
  // 走到 ui 节点（不 skip）
- const atUi=()=>{ok('init','test');doc('clarify-log.md','scope');ok('approve','clarify','confirmed');ok('advance');for(const p of ['prd.md','spec-delta.md'])doc(p,p==='prd.md'?'REQ-01 behavior':'content');ok('approve','specify','confirmed');ok('advance');doc('adr.md','content');ok('approve','adr','confirmed');ok('advance');};
+ const atUi=()=>{ok('init','test');doc('clarify-log.md','scope');ok('approve','clarify','confirmed');ok('advance');for(const p of ['prd.md','spec-delta.md'])doc(p,p==='prd.md'?'REQ-01 AC-01-1 behavior':'content');ok('approve','specify','confirmed');ok('advance');doc('adr.md','content');ok('approve','adr','confirmed');ok('advance');};
  // 合法 ui.md：含 ui-scope 声明块，files/affected 指向真实存在的界面文件
  const uiMd=(scope={})=>{
   const {mode='new',files=['src/App.vue'],affected=[]}=scope;
@@ -26,7 +33,7 @@ function fixture(t) {
   for(const a of affected)put(a,a.endsWith('.css')?'a{}':'export default {};');
   doc('ui.md',['```ui-scope',`mode: ${mode}`,`files: [${files.join(', ')}]`,`affected: [${affected.join(', ')}]`,'```','','prototype'].join('\n'));
  };
- return {base,root,run,ok,put,doc,read,setup,pass,atUi,uiMd};
+ return {base,root,env,run,ok,put,doc,read,setup,pass,atUi,uiMd};
 }
 
 test('check validates artifacts before approval but advance still requires approval',t=>{const f=fixture(t);f.ok('init','test');f.doc('clarify-log.md','scope');f.ok('check');assert.equal(f.run('advance').code,1);});
@@ -40,7 +47,7 @@ test('default state output is compact and full status remains available',t=>{
 });
 test('required artifacts reject assigned secrets without echoing them',t=>{
  const f=fixture(t);f.ok('init','test');f.doc('clarify-log.md','scope');f.ok('approve','clarify','confirmed');f.ok('advance');
- for(const p of ['prd.md','spec-delta.md'])f.doc(p,p==='prd.md'?'REQ-01 behavior':'content');f.ok('approve','specify','confirmed');f.ok('advance');f.doc('adr.md','content');f.ok('approve','adr','confirmed');f.ok('advance');f.ok('skip','ui','no UI');f.ok('skip','design','small');f.ok('approve','skip-design','用户确认跳过设计');
+ for(const p of ['prd.md','spec-delta.md'])f.doc(p,p==='prd.md'?'REQ-01 AC-01-1 behavior':'content');f.ok('approve','specify','confirmed');f.ok('advance');f.doc('adr.md','content');f.ok('approve','adr','confirmed');f.ok('advance');f.ok('skip','ui','no UI');f.ok('skip','design','small');f.ok('approve','skip-design','用户确认跳过设计');
  f.put('src/a.js','export const a=1;');f.doc('plan.md','password=supersecret');f.doc('plan/tasks.json',[{id:'T-01',title:'task',dependsOn:[],modules:['src'],acceptance:['works'],status:'pending'}]);
  const r=f.run('check');assert.equal(r.code,1);assert.match(r.out,/疑似凭证不得落盘/);assert.doesNotMatch(r.out,/supersecret/);
 });
@@ -269,7 +276,7 @@ for(const phase of ['documents moved','state saved'])test('legacy migration resu
  f.ok('migrate');
  const migrated=f.read('.t-flow/runs/t-flow/test/state.json');
  assert.equal(migrated.currentNode,'clarify');assert.deepEqual(migrated.approvals,{});
- assert.equal(fs.readFileSync(path.join(f.root,'docs/t-flow/change/test/prd.md'),'utf8'),'REQ-01 behavior');
+ assert.equal(fs.readFileSync(path.join(f.root,'docs/t-flow/change/test/prd.md'),'utf8'),'REQ-01 AC-01-1 behavior');
  assert.equal(fs.existsSync(path.join(f.root,'.t-flow/runs/t-flow/state.json')),false);
  f.ok('--change','test','status');
 });
@@ -393,7 +400,7 @@ function archiveFixture(t){
  const f=fixture(t),pp=path.join(f.base,'skills/t-flow/reference/workflow-protocol.json');
  const proto=JSON.parse(fs.readFileSync(pp));proto.config.specSyncRequired=false;fs.writeFileSync(pp,JSON.stringify(proto));
  f.setup();f.pass();f.ok('advance');f.ok('run','REQ-01','--input','src','--expect','PASS','--',process.execPath,'-e','console.log("PASS")');
- f.doc('test-report.md','report');f.doc('verify/test-results.json',{changeId:'test',tests:[{id:'REQ-01',required:true,status:'passed'}]});f.ok('advance');f.doc('archive-report.md','accepted');f.ok('approve','archive','accepted');return f;
+ f.doc('test-report.md','report');f.doc('verify/test-results.json',{changeId:'test',tests:[{id:'REQ-01',required:true,status:'passed',acceptance:['AC-01-1']}]});f.ok('advance');f.doc('archive-report.md','accepted');f.ok('approve','archive','accepted');return f;
 }
 for(const point of ['copy','publish','state'])test('archive resumes interruption after '+point,t=>{
  const f=archiveFixture(t),hook=path.join(f.base,'interrupt.cjs');
@@ -467,7 +474,7 @@ function liteFixture(t){
  const f=fixture(t);f.ok('init','test','--lite','local copy fix; no contracts changed');
  f.doc('prd.md','REQ-01 AC-01-1 fix');f.ok('approve','specify','confirmed');f.ok('advance');
  f.doc('plan.md','AC-01-1 -> src -> test');f.put('src/a.js','source');
- f.doc('plan/tasks.json',[{id:'T-01',title:'fix',dependsOn:[],modules:['src/a.js'],acceptance:['AC-01-1'],status:'pending'}]);f.ok('advance');return f;
+ f.doc('plan/tasks.json',[{id:'T-01',title:'fix',dependsOn:[],modules:['src/a.js'],level:'unit',acceptance:['AC-01-1'],status:'pending'}]);f.ok('advance');return f;
 }
 
 test('lite mode promotion preserves work but requires full scope confirmation',t=>{
@@ -544,7 +551,7 @@ test('migration cannot skip a newly introduced ADR approval',t=>{
  f.ok('migrate');assert.equal(f.read(statePath).currentNode,'adr');assert.equal(f.run('advance').code,1);
 });
 
-test('full workflow archives with required coverage without log or evidence files',t=>{const f=fixture(t);f.setup();f.pass();f.ok('advance');f.ok('run','REQ-01','--input','src','--expect','PASS','--',process.execPath,'-e','console.log("PASS")');f.doc('test-report.md','report');f.doc('verify/test-results.json',{changeId:'test',tests:[{id:'REQ-01',required:true,status:'passed'}]});f.ok('advance');f.doc('archive-report.md','accepted');f.put('docs/t-flow/openspec/specs/test/spec.md','spec');const hash=p=>spawnSync(process.execPath,['--input-type=module','-e',`import fs from 'node:fs';import crypto from 'node:crypto';console.log(crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'))`,path.join(f.root,p)],{encoding:'utf8'}).stdout.trim();const source='docs/t-flow/change/test/spec-delta.md',target='docs/t-flow/openspec/specs/test/spec.md';f.doc('archive/spec-sync.json',{changeId:'test',reviewed:true,files:[{source,target,sourceHash:hash(source),targetHash:hash(target)}]});f.ok('check');assert.equal(f.run('archive').code,1);f.ok('approve','archive','accepted');f.ok('init','other');f.put('docs/t-flow/change/other/clarify-log.md','other scope');const sibling=f.read('.t-flow/runs/t-flow/other/state.json');f.ok('--change','test','archive');f.ok('--change','test','doctor');assert.deepEqual(f.read('.t-flow/runs/t-flow/other/state.json'),sibling);assert.equal(fs.readFileSync(path.join(f.root,'docs/t-flow/change/other/clarify-log.md'),'utf8'),'other scope');assert.equal(fs.existsSync(path.join(f.root,'docs/t-flow/change/test')),false);assert.equal(f.read('.t-flow/runs/t-flow/test/state.json').currentNode,null);assert.equal(fs.readFileSync(path.join(f.root,'.t-flow/runs/t-flow/active'),'utf8').trim(),'other');f.ok('--change','test','status');assert.match(f.ok('list').out,/test.*已归档.*9\/9.*1\/1/);assert.equal(f.run('init','test').code,1);});
+test('full workflow archives with required coverage without log or evidence files',t=>{const f=fixture(t);f.setup();f.pass();f.ok('advance');f.ok('run','REQ-01','--input','src','--expect','PASS','--',process.execPath,'-e','console.log("PASS")');f.doc('test-report.md','report');f.doc('verify/test-results.json',{changeId:'test',tests:[{id:'REQ-01',required:true,status:'passed',acceptance:['AC-01-1']}]});f.ok('advance');f.doc('archive-report.md','accepted');f.put('docs/t-flow/openspec/specs/test/spec.md','spec');const hash=p=>spawnSync(process.execPath,['--input-type=module','-e',`import fs from 'node:fs';import crypto from 'node:crypto';console.log(crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'))`,path.join(f.root,p)],{encoding:'utf8'}).stdout.trim();const source='docs/t-flow/change/test/spec-delta.md',target='docs/t-flow/openspec/specs/test/spec.md';f.doc('archive/spec-sync.json',{changeId:'test',reviewed:true,files:[{source,target,sourceHash:hash(source),targetHash:hash(target)}]});f.ok('check');assert.equal(f.run('archive').code,1);f.ok('approve','archive','accepted');f.ok('init','other');f.put('docs/t-flow/change/other/clarify-log.md','other scope');const sibling=f.read('.t-flow/runs/t-flow/other/state.json');f.ok('--change','test','archive');f.ok('--change','test','doctor');assert.deepEqual(f.read('.t-flow/runs/t-flow/other/state.json'),sibling);assert.equal(fs.readFileSync(path.join(f.root,'docs/t-flow/change/other/clarify-log.md'),'utf8'),'other scope');assert.equal(fs.existsSync(path.join(f.root,'docs/t-flow/change/test')),false);assert.equal(f.read('.t-flow/runs/t-flow/test/state.json').currentNode,null);assert.equal(fs.readFileSync(path.join(f.root,'.t-flow/runs/t-flow/active'),'utf8').trim(),'other');f.ok('--change','test','status');assert.match(f.ok('list').out,/test.*已归档.*9\/9.*1\/1/);assert.equal(f.run('init','test').code,1);});
 
 for(const [flags,body] of [
  [['--expect','PASS'],'console.log("MISSING")'],
@@ -592,7 +599,7 @@ test('future documents block check approval and attempts to retain them by reope
 });
 
 test('reopen retains old future documents but blocks editing them before their stage',t=>{
- const f=fixture(t);f.setup();f.ok('reopen','specify');f.doc('prd.md','REQ-01 revised');f.ok('check');
+ const f=fixture(t);f.setup();f.ok('reopen','specify');f.doc('prd.md','REQ-01 AC-01-1 revised');f.ok('check');
  f.doc('adr.md','edited too soon');assert.match(f.run('approve','specify','confirmed').out,/提前生成或修改/);
 });
 
@@ -644,7 +651,8 @@ test('a timeout replaces prior success and cannot be bypassed by task status',t=
 test('unexecuted passed reports cannot satisfy delivery coverage',t=>{
  const f=fixture(t);f.setup('REQ-01 AC-01-1');f.pass();f.ok('advance');f.doc('test-report.md','passed');
  f.doc('verify/test-results.json',{changeId:'test',tests:[{id:'REQ-01',required:true,status:'passed',acceptance:['AC-01-1']}]});
- assert.match(f.run('check').out,/缺少实际验证结果/);
+ const s=f.read(statePath);delete s.validation;f.put(statePath,s);
+ assert.match(f.run('check').out,/缺少最新通过的验证结果/);
 });
 
 test('source changes block an already approved archive',t=>{
@@ -765,6 +773,17 @@ test('sensitive repair output is blocked and never persisted or printed',t=>{
 });
 
 function scopeTool(f,name){
+ if(process.platform==='win32'){
+  // Windows cannot spawn a POSIX shebang file directly. Use a named native Node
+  // executable and preload the same marker behavior only for that executable.
+  f.put('bin/marker.cjs',`if(require('node:path').dirname(process.execPath)===__dirname){
+    require('node:fs').appendFileSync('executions','run\\n');console.log('PASS');process.exit(0);
+  }`);
+  const exe=path.join(f.root,'bin',name+'.exe');
+  try{fs.linkSync(process.execPath,exe);}catch{fs.copyFileSync(process.execPath,exe);}
+  f.env.NODE_OPTIONS='--require ./bin/marker.cjs';
+  return exe.replaceAll('\\','/');
+ }
  f.put('bin/'+name,'#!/bin/sh\necho run >> executions\necho PASS\n');fs.chmodSync(path.join(f.root,'bin',name),0o755);return path.join(f.root,'bin',name);
 }
 for(const [tool,args] of [
@@ -811,7 +830,7 @@ test('test scope detects unfiltered tests inside shell commands and scripts',t=>
 function partialScopeFixture(t){
  const f=fixture(t);f.ok('init','test','--lite','local correction');f.doc('prd.md','REQ-01 AC-01-1 first behavior\nREQ-01 AC-01-2 second behavior');f.ok('approve','specify','confirmed');f.ok('advance');
  f.doc('plan.md','AC-01-1 -> a; AC-01-2 -> b');f.put('src/a.js','old-a');f.put('src/b.js','old-b');
- f.doc('plan/tasks.json',[{id:'T-01',title:'two related capabilities',dependsOn:[],modules:['src'],acceptance:['AC-01-1','AC-01-2'],status:'pending'}]);f.ok('advance');f.pass();f.ok('advance');
+ f.doc('plan/tasks.json',[{id:'T-01',title:'two related capabilities',dependsOn:[],modules:['src'],level:'unit',acceptance:['AC-01-1','AC-01-2'],status:'pending'}]);f.ok('advance');f.pass();f.ok('advance');
  for(const [ac,file,id] of [['AC-01-1','src/a.js','REQ-01-a'],['AC-01-2','src/b.js','REQ-01-b']])f.ok('run',id,'--ac',ac,'--input',file,'--',process.execPath,'-e','console.log("PASS")');
  f.doc('test-report.md','two results passed');f.doc('verify/test-results.json',{changeId:'test',tests:[{id:'REQ-01-a',required:true,status:'passed',acceptance:['AC-01-1']},{id:'REQ-01-b',required:true,status:'passed',acceptance:['AC-01-2']}]});f.ok('check');return f;
 }
@@ -832,7 +851,7 @@ test('test scope missing coverage requests only missing AC instead of a whole ta
 
 test('test scope verify binds only related task implementation modules',t=>{
  const f=fixture(t);f.ok('init','test','--lite','small fixes');f.doc('prd.md','REQ-01 AC-01-1 a\nREQ-02 AC-02-1 b');f.ok('approve','specify','confirmed');f.ok('advance');
- f.doc('plan.md','two independent tests');f.put('src/a.js','a');f.put('src/b.js','b');f.doc('plan/tasks.json',[1,2].map(i=>({id:'T-0'+i,title:'task',dependsOn:[],modules:['src/'+(i===1?'a':'b')+'.js'],acceptance:[i===1?'AC-01-1':'AC-02-1'],status:'pending'})));f.ok('advance');
+ f.doc('plan.md','two independent tests');f.put('src/a.js','a');f.put('src/b.js','b');f.doc('plan/tasks.json',[1,2].map(i=>({id:'T-0'+i,title:'task',dependsOn:[],modules:['src/'+(i===1?'a':'b')+'.js'],level:'unit',acceptance:[i===1?'AC-01-1':'AC-02-1'],status:'pending'})));f.ok('advance');
  for(const id of ['T-01','T-02']){f.ok('run',id,'--',process.execPath,'-e','console.log("PASS")');f.ok('task',id,'done');}f.ok('advance');f.ok('run','REQ-01','--',process.execPath,'-e','console.log("PASS")');
  const r=f.read('.t-flow/runs/t-flow/test/state.json').validation['verify:REQ-01'];assert.ok(r.inputs['src/a.js']);assert.equal(r.inputs['src/b.js'],undefined);
 });
@@ -886,4 +905,160 @@ test('test scope handles quoted Maven exclusions as shown in shell invocations',
 test('test scope ignores apparent selectors in shell comments',t=>{
  const f=liteFixture(t),exe=scopeTool(f,'pytest');
  const r=f.run('run','T-01','--','bash','-c',JSON.stringify(exe)+' -q # tests/test_required.py');assert.equal(r.code,1);assert.equal(fs.existsSync(path.join(f.root,'executions')),false);
+});
+
+const statePath='.t-flow/runs/t-flow/test/state.json';
+const verifyFile=file=>['--',process.execPath,'-e','require("assert").equal(require("fs").readFileSync("'+file+'","utf8"),"ok")'];
+function planned(t,shared=false){
+ const f=fixture(t);
+ f.ok('init','test','--lite','targeted');
+ f.doc('prd.md','REQ-01\nAC-01-1 one\n'+(shared?'':'AC-01-2 two'));
+ f.ok('approve','specify','confirmed','--advance');
+ f.doc('plan.md','shared mapping');f.put('a.js','ok');f.put('b.js','broken');
+ const tasks=['a','b'].map((id,i)=>({id,title:id,dependsOn:[],modules:[id+'.js'],level:'unit',acceptance:['AC-01-'+(shared?1:i+1)],status:'pending'}));
+ f.doc('plan/tasks.json',tasks);return {f,tasks};
+}
+test('optimized shared AC does not verify an untouched second task',t=>{
+ const {f}=planned(t,true);f.ok('advance');
+ f.ok('run','a','--complete',...verifyFile('a.js'));
+ assert.equal(f.run('task','b','done').code,1);
+ assert.equal(f.run('advance').code,1);
+});
+test('optimized same verify id takes current AC and inputs',t=>{
+ const {f}=planned(t);f.ok('advance');f.put('b.js','ok');
+ for(const id of ['a','b'])f.ok('run',id,'--complete',...verifyFile(id+'.js'));
+ f.ok('advance');
+ for(const [id,n] of [['a',1],['b',2]])f.ok('run','REQ-01','--ac','AC-01-'+n,...verifyFile(id+'.js'));
+ const r=f.read(statePath).validation['verify:REQ-01'];
+ assert.deepEqual(r.acceptance,['AC-01-2']);assert.ok(r.inputs['b.js']);assert.ok(!r.inputs['a.js']);
+});
+
+
+test('optimized coverage rejects orphan, duplicate, unknown, unmapped and untyped criteria early',t=>{
+ const {f,tasks}=planned(t);
+ tasks[1].acceptance=['AC-99-1'];delete tasks[1].level;f.doc('plan/tasks.json',tasks);
+ const r=f.run('coverage');assert.equal(r.code,1);
+ for(const what of ['未知验收标准','缺少验证方式','未规划 AC'])assert.ok(r.out.includes(what),r.out);
+ assert.equal(f.run('advance').code,1);f.ok('reopen','specify');
+ for(const prd of ['REQ-01','REQ-01 AC-01-1\nAC-01-1','REQ-01 AC-02-1','REQ-01 AC-01-x']) {
+  f.doc('prd.md',prd);assert.equal(f.run('check').code,1);
+ }
+});
+test('optimized suite runs once across tasks, tracks inputs, compact context and report',t=>{
+ const {f,tasks}=planned(t,true);
+ f.put('b.js','ok');f.put('test.cjs','for(const name of ["a.js","b.js"])require("assert").equal(require("fs").readFileSync(name,"utf8"),"ok")');
+ tasks[0].suites=[{id:'both',tasks:['a','b'],level:'unit',inputs:['test.cjs'],acceptance:['AC-01-1'],command:[process.execPath,'test.cjs']}];
+ f.doc('plan/tasks.json',tasks);f.doc('plan.md','mapping\nAC-01-1 test.cjs');f.ok('advance');
+ const ctx=JSON.parse(f.ok('task','start','a').out);assert.equal(ctx.task.id,'a');assert.deepEqual(ctx.sections[0].lines,[2]);
+ assert.deepEqual(JSON.parse(f.ok('verify-missing').out).commands,['run-suite both']);
+ f.ok('run-suite','both');for(const id of ['a','b'])f.ok('task',id,'done');
+ f.ok('advance');assert.equal(JSON.parse(f.ok('context','--compact').out).acceptance.length,1);
+ f.ok('report','--generate','--check');
+ assert.equal(JSON.parse(f.ok('metrics').out).counts.runs,1);
+ f.put('test.cjs','changed');assert.match(f.ok('context','--changed').out,/test.cjs/);
+ assert.equal(f.run('report','--generate','--check').code,1);
+ assert.equal(f.read('docs/t-flow/change/test/verify/test-results.json').tests[0].status,'not_run');
+});
+test('optimized planned suite cannot bypass full-test scope',t=>{
+ const {f,tasks}=planned(t);
+ tasks[0].suites=[{id:'all',level:'unit',inputs:['a.js'],acceptance:['AC-01-1'],command:['node','--test']}];
+ f.doc('plan/tasks.json',tasks);f.ok('advance');
+ assert.match(f.run('run-suite','all').out,/无定向范围/);
+ assert.match(f.ok('run-suite','all','--full','fixture').out,/FULL_TEST_APPROVAL_REQUIRED/);
+ assert.equal(f.read(statePath).validation,undefined);
+});
+test('optimized repeated failure is summarized, successful rerun clears it',t=>{
+ const {f}=planned(t);f.ok('advance');
+ for(const count of [1,2]) {
+  const r=f.run('run','b',...verifyFile('b.js'));
+  assert.equal(r.code,1);assert.match(r.out,/assertion/);assert.ok(r.out.includes('"repeat":'+count));
+ }
+ assert.match(f.ok('context','--failed').out,/AC-01-2/);
+ f.put('b.js','ok');f.ok('run','b','--complete',...verifyFile('b.js'));
+ assert.deepEqual(JSON.parse(f.ok('affected').out).failed,[]);
+});
+test('optimized migration preview is read-only, criterion edits preserve unrelated checks',t=>{
+ const {f}=planned(t);f.ok('advance');f.put('b.js','ok');
+ for(const id of ['a','b'])f.ok('run',id,'--complete',...verifyFile(id+'.js'));
+ const state=f.read(statePath);
+ const pathToProto=path.join(f.base,'skills/t-flow/reference/workflow-protocol.json');
+ const p=JSON.parse(fs.readFileSync(pathToProto));p.comment+=' test';fs.writeFileSync(pathToProto,JSON.stringify(p));
+ const preview=JSON.parse(f.ok('migrate','--preview').out);assert.equal(preview.stage,'execute');assert.deepEqual(f.read(statePath),state);
+ f.ok('migrate');f.ok('reopen','specify');f.doc('prd.md','REQ-01\nAC-01-1 updated\nAC-01-2 two');
+ f.ok('approve','specify','confirmed','--advance');f.ok('advance');
+ const affected=JSON.parse(f.ok('affected').out);assert.deepEqual(affected.valid,['b']);assert.deepEqual(affected.missing,[{task:'a',ac:'AC-01-1'}]);
+});
+test('optimized manual acceptance remains pending and requires an observation',t=>{
+ const {f,tasks}=planned(t);tasks[0].level='manual';f.doc('plan/tasks.json',tasks);f.ok('advance');f.put('b.js','ok');
+ for(const id of ['a','b'])f.ok('run',id,'--complete',...verifyFile(id+'.js'));
+ f.ok('advance');f.ok('report','--generate');
+ const file='verify/test-results.json',r=f.read('docs/t-flow/change/test/'+file);
+ assert.equal(r.tests[0].status,'not_run');r.tests[0].status='passed';f.doc(file,r);
+ assert.match(f.run('check').out,/人工观察/);r.tests[0].observation='observed';f.doc(file,r);
+ f.ok('report','--generate','--check');
+});
+
+test('optimized metrics distinguish observed tokens from artifact sizes',t=>{
+ const {f}=planned(t);f.ok('metrics','--add','inputTokens=50','outputTokens=20','repeatedReads=1');
+ f.ok('metrics','--add','inputTokens=5');assert.equal(f.run('metrics','--add','inputTokens=-2').code,1);
+ const r=JSON.parse(f.ok('metrics').out);
+ assert.equal(r.host.plan.inputTokens,55);assert.ok(r.artifactCharacters.specify>0);
+});
+test('optimized rejects impossible shared dependencies and mismatched levels',t=>{
+ const {f,tasks}=planned(t,true);
+ tasks[1].dependsOn=['a'];
+ tasks[0].suites=[{id:'both',tasks:['a','b'],level:'unit',inputs:['a.js'],acceptance:['AC-01-1'],command:['node','a.js']}];
+ f.doc('plan/tasks.json',tasks);assert.match(f.run('advance').out,/前置任务/);
+ delete tasks[0].suites;f.doc('plan/tasks.json',tasks);f.ok('advance');
+ assert.match(f.run('run','a','--level','build',...verifyFile('a.js')).out,/层级/);
+ assert.match(f.run('task','start','b').out,/依赖未完成/);
+});
+test('optimized report preserves handwritten notes and failed verification cannot be relabeled',t=>{
+ const {f}=planned(t);f.ok('advance');f.put('b.js','ok');
+ for(const id of ['a','b'])f.ok('run',id,'--complete',...verifyFile(id+'.js'));
+ f.ok('advance');f.doc('test-report.md','manual note');
+ assert.match(f.run('report','--generate').out,/保留人工/);
+ assert.equal(f.run('run','REQ-01','--ac','AC-01-1','--',process.execPath,'-e','process.exit(1)').code,1);
+ assert.match(f.run('run','REQ-01','--ac','AC-01-2',...verifyFile('b.js')).out,/原失败范围/);
+ f.ok('report','--generate','--replace-markdown');
+ assert.equal(f.read('docs/t-flow/change/test/verify/test-results.json').tests[0].status,'failed');
+});
+
+test('optimized installed runner loads every helper and rejects absent approval text',t=>{
+ const {proj,install}=installerFixture(t);
+ const r=install('--apply','--no-link-claude');assert.equal(r.status,0,r.stdout+r.stderr);
+ const run=(...args)=>spawnSync(process.execPath,[path.join(proj,'.agents/skills/t-flow/scripts/yt.mjs'),...args],{cwd:proj,encoding:'utf8',env:{...process.env,TFLOW_RUN_ROOT:proj}});
+ const init=run('init','installed','--lite','local');
+ assert.equal(init.status,0,init.stderr);assert.match(run('approve','specify','--advance').stderr,/确认原文/);
+});
+
+test('result-only rewrites drop legacy references without reading files or losing observations',t=>{
+ const {f,tasks}=planned(t);
+ const legacy={evidence:'evidence/old.json',runId:'old',logPath:'logs/old.log',reuse:{runId:'old'}};
+ f.doc('plan/tasks.json',tasks.map(task=>({...task,...legacy})));f.ok('advance');
+ const ctx=f.ok('task','start','a').out;
+ assert.doesNotMatch(ctx,/evidence\/|old\.log|runId/);
+ const base='docs/t-flow/change/test/';
+ assert.doesNotMatch(JSON.stringify(f.read(base+'plan/tasks.json')),/evidence|logPath|runId|reuse/);
+ f.put('b.js','ok');
+ for(const id of ['a','b'])f.ok('run',id,'--complete',...verifyFile(id+'.js'));
+ f.ok('advance');
+ const tests=[{id:'REQ-01-a',acceptance:['AC-01-1'],required:true,status:'passed',observation:'verified',...legacy}];
+ f.doc('verify/test-results.json',{changeId:'test',tests,...legacy});
+ f.ok('report','--generate','--check');
+ const report=f.read(base+'verify/test-results.json');
+ assert.equal(report.tests[0].observation,'verified');
+ assert.doesNotMatch(JSON.stringify(report),/evidence|logPath|runId|reuse/);
+ for(const dir of ['logs','evidence','attempts'])assert.equal(fs.existsSync(path.join(f.root,base,dir)),false);
+});
+test('result-only quick fix strips obsolete test metadata on unchanged success',t=>{
+ const f=quickFixFixture(t);
+ const file='verify/test-results.json',base='docs/t-flow/change/test/';
+ const report=f.read(base+file);
+ Object.assign(report.tests[0],{evidence:'evidence/test.json',log:'logs/test.log',runId:'legacy',note:'retain'});
+ f.doc(file,report);
+ f.ok('fix','T-01','--',process.execPath,'-e','require("node:assert").equal(require("node:fs").readFileSync("src/a.js","utf8"),"source")');
+ const current=f.read(base+file);
+ assert.doesNotMatch(JSON.stringify(current),/evidence|logs\/|runId/);assert.equal(current.tests[0].note,'retain');
+ f.ok('check');
 });

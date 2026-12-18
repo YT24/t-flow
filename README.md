@@ -49,13 +49,44 @@ node skills/t-flow/scripts/yt.mjs help
 - 公共规则集中在 runtime-contract.md；验证规则在 verification.md；仅需 E2E 或异常恢复时加载相应参考文档。同会话未变文件不重复读取。必需产物和运行输出有凭证扫描，命中只显示规则名；已落盘凭证先轮换再脱敏，Git 历史清理不自动执行。
 - advance 自带校验；非确认节点无需无变化地先 check 再 advance。check 用于展示待确认产物或诊断。
 
+## 按任务恢复与增量验证
+
+新建变更采用状态版本 2。默认编号规则下，每个 REQ 至少有一条 AC，AC-NN-N 的第一段数字与 REQ-NN 对应。每条 AC 在 PRD 中只定义一行，同一 REQ 可以关联多个表格行。跨文档引用编号，避免重复描述。指定验证方式可在 AC 行标注 `[unit]` 等，或在任务上填 level，或用套件声明。方式为 static、build、unit、component、integration、e2e、manual。涉及多个层级时按 AC 拆分。旧状态仍可读取；自定义需求编号项目按原配置核对需求覆盖。
+
+任务数组见 [tasks.json](skills/t-flow/templates/tasks.json)。suites 可省略。共享套件只定义一次，tasks 列参与任务，默认当前任务。command 用参数数组，inputs 必须包含测试文件、配置和额外依赖。先检查命令和输入再执行。每个声明的套件均需通过，关联任务的实现自动绑定。同一必测套件不能同时关联前置及依赖任务。手工验证用 manual 任务，实际操作后填写观察。
+
+以下命令均接在 `node skills/t-flow/scripts/yt.mjs --change <id>` 之后，按当前阶段使用。
+
+| 操作 | 用途 |
+|---|---|
+| `coverage` | 只读检查 PRD 和已有任务映射，异常返回非零 |
+| `approve specify <原文> --advance` | 一次确认当前阶段并推进，归档仍单独确认 |
+| `task start T-01` | 标记进行中并返回任务上下文 |
+| `context T-01 --compact` | 查看 AC、相关计划和设计行号、源文件及验证摘要 |
+| `context --missing`、`--changed`、`--failed` | 分别过滤缺口、过期和失败记录 |
+| `run-suite S-01` | 用计划命令执行目标套件，保留范围与审批检查 |
+| `run T-01 --complete --input tests/a.js -- node tests/a.js` | 已审查改动时验证并尝试完成任务，缺少覆盖仍阻断 |
+| `affected` | 查看有效、失败、失效原因及缺失任务与 AC |
+| `verify-missing` | 只列出待补项和计划套件命令，由执行者核实后运行 |
+| `report --generate --check` | 在 verify 更新报告并校验交付条件 |
+| `migrate --preview` | 只读预览回退阶段、保留审批、失效记录和缺失产物，缺失项仍须先处理 |
+| `metrics` | 按阶段统计产物字符数，汇总写命令、执行耗时、失败、重复失败、共享结果及回退次数 |
+
+编码前先定位同类实现、调用方与现有测试。缺陷优先复现失败，修复后复验。任务完成前审查实际差异和新增文件，关注异常、权限、事务、兼容性及直接调用方。审查结论由执行者负责，CLI 不判断代码语义。
+
+审批继续绑定阶段产物。新版执行记录分开计算实现输入与验收指纹，后者包含相关任务范围、AC 行、套件定义和 PRD 公共约束。单条 AC 变化只影响覆盖它的套件，公共约束变化保守失效。设计或计划叙述调整须重新确认，若改变了实际验证条件，同步修改 AC、任务或套件并重测。跨任务仅凭相同 AC 不能复用。失败摘要含类别与相同失败次数，不保存失败正文。
+
+报告生成只刷新生成行，保留自填用例。人工项默认 not_run，先运行入口验证，再按实际观察更新 JSON 的 status 和 observation，移除过期 reason 后重建报告。手写 Markdown 默认不覆盖，确认可重建后才加 `--replace-markdown`。已有结果与外部环境是否一致仍须人工核实。
+
+宿主可选择按当前阶段累计增量，如 `metrics --add inputTokens=500 outputTokens=120`。可选字段还有 readChars、outputChars、repeatedReads、cliCalls、reusedRuns、firstPassFixes、fixes。只传非负整数，不记录会话或日志。没有宿主数据时不会虚构 Token 数或节省比例。
+
 ## 精简验证与套件复用
 
-前端不新增或执行单元测试、组件测试，不为此安装 Vitest/Jest 等测试框架；保留构建/静态检查与必要的页面、交互验收。后端单元测试规则不变；构建成功不能代替真实交互验收，E2E 仍按已确认 AC 按需执行，不自动扩大验证范围。
+前端按风险选择验证。文案、样式用静态检查、构建或目标页面检查，复杂逻辑可复用已有定向单元测试或组件测试，不默认安装框架。后端保留定向单测，真实交互仍须实际验收。
 
-默认采用最低有效验证层级，只运行受影响测试与直接依赖回归；同一次真实套件可覆盖多条相关 AC，不为登记重复执行。公共模块改动前置为独立任务，后续任务等待依赖完成。输入或环境变化时只重跑受影响文件、测试类或用例。verify 根据 --ac 或用例 acceptance 关联任务，不再默认绑定全部任务模块；局部 fix 用 --ac 和具体实现 --input 只更新本次覆盖的 AC，复用其余有效结果。
+默认采用最低有效验证层级，只运行受影响测试与直接依赖回归；同一次真实套件可覆盖多条相关 AC，不为登记重复执行。公共模块改动前置为独立任务，后续任务等待依赖完成。输入或环境变化时只重跑受影响文件、测试类或用例。人工观察对实现、测试、环境或验收条件的变化敏感，变化后须重新观察并更新报告。verify 根据 --ac 或用例 acceptance 关联任务，不再默认绑定全部任务模块；局部 fix 用 --ac 和具体实现 --input 只更新本次覆盖的 AC，复用其余有效结果。
 
-最终测试经 run 执行，最新状态与输入指纹覆盖保存在已有 state.json；普通 Shell 用于调试。run 成功只显示摘要，失败在终端显示必要错误片段，不创建 logs/、evidence/、attempts/，无需证据引用或 reuse。测试报告只记录逐条 AC 的实际结果、失败或未测原因及总结果。机器结果示例：
+最终测试经 run 或 run-suite 执行，最新状态与输入指纹覆盖保存在已有 state.json；普通 Shell 用于调试。run 成功只显示摘要，失败在终端显示必要错误片段，不创建 logs/、evidence/、attempts/，无需证据引用或 reuse。测试报告只记录逐条 AC 的实际结果、失败或未测原因及总结果。机器结果示例：
 
 ```json
 {
@@ -71,8 +102,8 @@ node skills/t-flow/scripts/yt.mjs help
 ## 执行验证
 
 ```sh
-node skills/t-flow/scripts/yt.mjs --change example run T-01 \
-  --expect 'passed' --reject 'failed: [1-9]' -- node --test tests/order.test.js
+node skills/t-flow/scripts/yt.mjs --change example run T-01 --input tests/order.test.js \
+  --expect 'pass [1-9]' --reject 'fail [1-9]' -- node --test --test-reporter=tap tests/order.test.js
 node skills/t-flow/scripts/yt.mjs --change example task T-01 done
 ```
 
@@ -96,7 +127,7 @@ UI 声明 ui-scope（mode、files、affected、prototypes）；new 实现路径�
 
 归档需真实验收与用户确认。完整模式还须核对正式 Spec 同步；轻量不要求 Spec 文件，但契约变化必须升级模式。archive-pending.json 保存恢复记录与摘要，归档中断重试指定 change 的 archive，不手工删除源目录；遇到冲突保留现场。归档不改变 active，不自动提交、发布或合并。
 
-根目录只保留阶段 Markdown；JSON 放 plan/verify/archive，原型放 prototypes/，截图 screenshots/。散文件只告警，不自动删除。测试脚本放项目测试位置。不生成或引用日志与证据文件；旧版本的 logs/evidence 目录不再用于验收，可清理。
+根目录只保留阶段 Markdown；JSON 放 plan/verify/archive，原型放 prototypes/，截图 screenshots/。散文件只告警，不自动删除。测试脚本放项目测试位置。运行器不会生成 evidence/、logs/ 或 attempts/，也不要求提供这些文件。切换任务状态时会去掉任务清单中的旧证据和日志引用，重建报告或同步快速修复结果时会去掉旧用例的 evidence、runId、reuse 及日志路径等字段，保留备注和人工观察。旧文件不会自动删除，手写文档和已归档内容不会被批量改写。外部测试工具的文件输出需在工具自身关闭。
 
 已有未归档 change 的独立快速修复仍可显式 `/t-flow-fix <change-id> <问题描述>`：普通“修复”请求不会自动启用此命令。execute/verify/archive 使用 `fix <任务id> --repair <项目内 Bash 脚本> [验证参数] -- <测试命令>`，在同一 change 锁内修复并验证，共用最新结果与输入指纹。只更新受影响结果，不推进阶段、不改任务状态或审批原文；修复脚本不得改写需求、设计、计划或工作流状态，范围变化回到对应阶段重新确认。verify/archive 只同步已有报告的结果，不创建或追加 fix-log.md。历史记录保留，不生成 logs/evidence；代码变化后旧交付验收须重新确认。新建小任务仍优先轻量模式。
 
