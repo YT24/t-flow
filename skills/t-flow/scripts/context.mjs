@@ -1,4 +1,5 @@
 import {suitesOf} from './plan.mjs';
+import {databaseFile} from './database.mjs';
 
 export function taskContext({state,options,tasks,prd,summary,readOptional,base,artifacts,blockers}) {
   const stage=state.currentNode;
@@ -17,9 +18,10 @@ export function taskContext({state,options,tasks,prd,summary,readOptional,base,a
   const acceptance=[...prd.rows].filter(([ac])=>scoped.has(ac)&&(!filters.length||filtered.has(ac)))
     .map(([ac,{line,text}])=>({ac,line,text}));
   const paths={specify:['clarify-log.md'],adr:['prd.md'],ui:['prd.md'],design:['prd.md','adr.md','ui.md'],
-    plan:['prd.md','design.md'],execute:['plan.md','design.md'],verify:['prd.md','verify/test-results.json'],
+    plan:['prd.md','design.md',databaseFile],execute:['plan.md','design.md',databaseFile],verify:['prd.md','verify/test-results.json',databaseFile],
     archive:['test-report.md','spec-delta.md','archive/spec-sync.json']};
   const readFiles=[],sections=[];
+  const designingSchema=stage==='design' && artifacts.includes(base+'/'+databaseFile);
   for (const path of paths[stage]||[]) {
     const content=readOptional(path);
     if (content===undefined) continue;
@@ -49,5 +51,5 @@ export function taskContext({state,options,tasks,prd,summary,readOptional,base,a
     }));
   return {changeId:state.changeId,profile:state.profile||'full',stage,blockers,task,acceptance,
     readFiles:[...new Set([...readFiles,...(task?.modules||[])])],sections,suites,results,
-    requiredArtifacts:compact?undefined:artifacts,next};
+    requiredArtifacts:compact&&!designingSchema?undefined:artifacts,next};
 }

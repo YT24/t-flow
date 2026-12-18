@@ -49,6 +49,17 @@ node skills/t-flow/scripts/yt.mjs help
 - 公共规则集中在 runtime-contract.md；验证规则在 verification.md；仅需 E2E 或异常恢复时加载相应参考文档。同会话未变文件不重复读取。必需产物和运行输出有凭证扫描，命中只显示规则名；已落盘凭证先轮换再脱敏，Git 历史清理不自动执行。
 - advance 自带校验；非确认节点无需无变化地先 check 再 advance。check 用于展示待确认产物或诊断。
 
+## 表结构设计与迁移
+
+新增或调整表、字段、索引、约束时使用完整模式。只读写已有表且无结构变更时，无需创建数据库设计文档。
+
+1. **Specify** 在 PRD 中独立一行写 `database: true`，说明字段、唯一性和业务关联。轻量变更先用 `promote` 升级。
+2. **Design** 按 [数据库设计模板](skills/t-flow/templates/database.md) 编写 `design/database.md`，在 `design.md` 中用 `[数据库设计](design/database.md)` 链接。填写表与字段、索引与逻辑关联、迁移与规范核对、正向 DDL、回滚 SQL。每个脚本用独立的 `sql path=db/migration/001_change.sql` 围栏代码块，路径按目标项目调整，使用正斜杠。正向、回滚文件分开，均需完整 SQL。展示表结构和脚本后一起确认 Design。禁止跳过设计，修改后须重新确认。
+3. **Plan / Execute** 将每个脚本路径明确列在任务 `modules` 中。执行阶段原样写入已确认 SQL。运行器比较文件内容时统一换行并忽略首尾空白，发现差异会阻断执行或交付。涉及需求范围变化时先回退需求阶段。
+4. **Verify / Archive** 在隔离库检查实际字段、索引、迁移、回滚和应用层关联行为，核对 ORM 生成 SQL 及数据库元数据，再同步正式规范。运行器不自动执行迁移。
+
+**禁止数据库外键。** 仅用逻辑关联，在应用层校验关联对象、处理事务并发、删除及孤立数据。运行器检查设计稿中的 SQL 代码块、任务实现范围内的 `.sql` 文件（含目录）和显式传入的 SQL 文件，拒绝 `FOREIGN KEY` 与列级 `REFERENCES`。静态检查无法覆盖所有数据库方言、动态拼接或 ORM 自动生成的 SQL，这些仍须实测。
+
 ## 按任务恢复与增量验证
 
 新建变更采用状态版本 2。默认编号规则下，每个 REQ 至少有一条 AC，AC-NN-N 的第一段数字与 REQ-NN 对应。每条 AC 在 PRD 中只定义一行，同一 REQ 可以关联多个表格行。跨文档引用编号，避免重复描述。指定验证方式可在 AC 行标注 `[unit]` 等，或在任务上填 level，或用套件声明。方式为 static、build、unit、component、integration、e2e、manual。涉及多个层级时按 AC 拆分。旧状态仍可读取；自定义需求编号项目按原配置核对需求覆盖。

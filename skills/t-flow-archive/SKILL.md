@@ -11,4 +11,6 @@ description: 仅由 t-flow 入口路由到本阶段时使用。
 
 完整模式将 spec-delta 合并到正式 Spec，保留未修改行为，生成 archive/spec-sync.json（源/目标 SHA256、reviewed:true）。未采用正式 Spec 需项目明确决定，不为单次归档关闭检查。
 
+涉及表结构时同步正式数据模型、逻辑关联和迁移规范，引用已确认脚本与验证结果。
+
 展示验收结论、未测项和残余问题，取得实际确认后 approve archive，再 archive。不先重复执行同一套验证，不自动提交、部署或合并。归档中断重试同一 archive，冲突再按 recovery.md 排查。

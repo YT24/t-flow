@@ -1062,3 +1062,89 @@ test('result-only quick fix strips obsolete test metadata on unchanged success',
  assert.doesNotMatch(JSON.stringify(current),/evidence|logs\/|runId/);assert.equal(current.tests[0].note,'retain');
  f.ok('check');
 });
+
+const schemaDoc='design/database.md';
+const ddl='CREATE TABLE ticket (id BIGINT PRIMARY KEY, owner_id BIGINT NOT NULL);';
+const undo='DROP TABLE ticket;';
+function schemaText(up=ddl,down=undo){
+ return [
+  '# 数据库设计','## 表与字段','ticket.id BIGINT 主键，owner_id BIGINT 非空',
+  '## 索引与逻辑关联','owner_id 与用户逻辑关联，应用校验存在性并限制删除',
+  '## 迁移与规范核对','遵循项目命名。空表首次上线，回退前备份。',
+  '## 正向 DDL','```sql path=db/up.sql',up,'```',
+  '## 回滚 SQL','```sql path=db/down.sql',down,'```'
+ ].join('\n');
+}
+function schemaFixture(t){
+ const f=fixture(t);f.ok('init','test');f.doc('clarify-log.md','scope');
+ f.ok('approve','clarify','confirmed','--advance');
+ f.doc('prd.md','database: true\nREQ-01 AC-01-1 save ticket [integration]');f.doc('spec-delta.md','ticket');
+ f.ok('approve','specify','confirmed','--advance');f.doc('adr.md','logical relations only');
+ f.ok('approve','adr','confirmed','--advance');f.ok('skip','ui','no UI');
+ f.doc('design.md','[数据库设计](design/database.md)');return f;
+}
+
+test('database design is optional, but must not be produced early or skipped for schema changes',t=>{
+ const f=fixture(t);f.ok('init','test');f.doc('clarify-log.md','scope');f.doc(schemaDoc,schemaText());
+ assert.match(f.run('check').out,/提前生成或修改/);
+ const lite=fixture(t);lite.ok('init','test','--lite','local');lite.doc('prd.md','database: true\nREQ-01 AC-01-1 ticket');
+ assert.match(lite.run('approve','specify','confirmed').out,/promote/);
+ const db=schemaFixture(t);db.doc('design.md','ticket');
+ assert.match(db.run('skip','design','small').out,/不可跳过/);
+ assert.match(db.run('check').out,/database\.md/);
+ assert.match(db.ok('context').out,/design\/database\.md/);
+ db.doc(schemaDoc,schemaText());assert.match(db.run('approve','design','ok').out,/须引用/);
+});
+test('database design rejects foreign keys in both directions, missing rollback and unapproved changes',t=>{
+ const f=schemaFixture(t);
+ for(const text of [
+  schemaText('ALTER TABLE ticket ADD CONSTRAINT fk_owner FoReIgN /* gap */ KEY (owner_id) REFERENCES person(id);'),
+  schemaText('CREATE TABLE ticket (owner_id BIGINT ReFeReNcEs person(id));'),
+  schemaText(ddl,'ALTER TABLE ticket ADD FOREIGN\n KEY (owner_id) REFERENCES person(id);'),
+  schemaText(ddl,'/*!80000 ALTER TABLE ticket ADD FOREIGN KEY (owner_id) REFERENCES person(id) */;')
+ ]){
+  f.doc(schemaDoc,text);assert.match(f.run('approve','design','confirmed').out,/禁止使用数据库外键/);
+ }
+ f.doc(schemaDoc,schemaText().split('## 回滚 SQL')[0]);assert.match(f.run('check').out,/回滚 SQL/);
+ f.doc(schemaDoc,schemaText(ddl+"\n-- FOREIGN KEY is forbidden\nCOMMENT ON TABLE ticket IS 'references';"));
+ f.ok('check');f.ok('approve','design','confirmed');
+ f.doc(schemaDoc,schemaText());assert.match(f.run('advance').out,/确认已失效/);
+ f.ok('approve','design','confirmed','--advance');
+ f.doc(schemaDoc,schemaText()+'\nchanged');assert.match(f.run('check').out,/reopen design/);
+});
+test('database design binds both migration files to plan and blocks changed SQL before execution',t=>{
+ const f=schemaFixture(t);f.doc(schemaDoc,schemaText());f.ok('approve','design','confirmed','--advance');
+ assert.match(f.ok('context','--compact').out,/design\/database\.md/);
+ f.doc('plan.md','AC-01-1 migration');
+ const task={id:'T1',title:'migration',dependsOn:[],modules:['db/up.sql'],acceptance:['AC-01-1'],status:'pending'};
+ f.doc('plan/tasks.json',[task]);assert.match(f.run('advance').out,/db\/down.sql/);
+ task.modules.push('db/down.sql');f.doc('plan/tasks.json',[task]);f.ok('advance');
+ f.put('db/down.sql',undo);
+ const command=['run','T1','--complete','--',process.execPath,'-e','require("fs").writeFileSync("started","1")'];
+ for(const [text,error] of [[ddl.replace('BIGINT','INT'),/与已确认/],[ddl+'\nALTER TABLE ticket ADD FOREIGN KEY(owner_id) REFERENCES person(id);',/禁止使用数据库外键/]]){
+  f.put('db/up.sql',text);assert.match(f.run(...command).out,error);
+  assert.equal(fs.existsSync(path.join(f.root,'started')),false);
+ }
+ f.put('db/up.sql',ddl+'\r\n');f.ok(...command);f.ok('advance');
+ f.put('db/down.sql','ALTER TABLE ticket ADD COLUMN p BIGINT REFERENCES person(id);');
+ assert.match(f.run('report','--generate','--check').out,/禁止使用数据库外键/);
+});
+test('database design rejects undeclared DDL in lite tasks and permits standalone data changes',t=>{
+ const {f,tasks}=planned(t);tasks[0].modules=['seed.sql'];f.doc('plan/tasks.json',tasks);f.ok('advance');
+ f.put('seed.sql',ddl);assert.match(f.run('run','a','--',process.execPath,'--version').out,/promote/);
+ f.put('seed.sql',"UPDATE ticket SET title='references' WHERE id=42;");
+ f.ok('run','a','--complete','--',process.execPath,'--version');
+});
+
+test('database design checks directory modules, SQL inputs and post-repair contents',t=>{
+ const {f,tasks}=planned(t);tasks[0].modules=['db'];f.doc('plan/tasks.json',tasks);f.ok('advance');
+ const bad='ALTER TABLE ticket ADD COLUMN user_id BIGINT REFERENCES person(id);';
+ const cmd=['--',process.execPath,'-e','require("fs").writeFileSync("unexpected","1")'];
+ f.put('db/nested/seed.sql',bad);
+ assert.match(f.run('run','a',...cmd).out,/禁止使用数据库外键/);
+ f.put('db/nested/seed.sql','SELECT 1;');f.put('check.sql',bad);
+ assert.match(f.run('run','a','--input','check.sql',...cmd).out,/禁止使用数据库外键/);
+ f.put('repair.sh',"printf '%s' '"+bad+"' > db/nested/seed.sql\n");
+ assert.match(f.run('fix','a','--repair','repair.sh',...cmd).out,/禁止使用数据库外键/);
+ assert.equal(fs.existsSync(path.join(f.root,'unexpected')),false);
+});

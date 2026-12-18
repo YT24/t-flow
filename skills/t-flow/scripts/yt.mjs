@@ -4,6 +4,7 @@ import {resultsFor,generateReport,renderReport,diagnose,resultFields,resultOnly}
 import {createScopeCheck} from './scope.mjs';
 import {taskContext} from './context.mjs';
 import {parseCommand} from './command.mjs';
+import {databaseFile,declaresDatabase,databaseScripts,checkDesignSQL,checkDatabasePlan,checkImplementation,checkSQL} from './database.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -136,13 +137,40 @@ function save(s,action){
  }
  if(action)s.history.push({action,at:new Date().toISOString()});s.updatedAt=new Date().toISOString();writeStateFile(s);}
 function node(id){const n=nodes.find(n=>n.id===id);if(!n)throw Error('未知节点 '+id);return n;}
-function files(n){if(profile==='lite'&&['specify','archive'].includes(n.id))return ['docs/t-flow/current/'+(n.id==='specify'?'prd.md':'archive-report.md')];return n.outputSchemas.flatMap(id=>{const schema=protocol.outputSchemas.find(x=>x.id===id);if(!schema)throw Error('缺少 schema '+id);return schema.artifacts.filter(a=>a.required).flatMap(a=>a.paths);});}
+function databaseRequired(base){
+ const optional=name=>fs.existsSync(safe(base+'/'+name))?read(base+'/'+name):'';
+ return fs.existsSync(safe(base+'/'+databaseFile)) || declaresDatabase(optional('prd.md')) ||
+   optional('design.md').includes(databaseFile);
+}
+function approvedScripts(){
+ const file=docDir()+'/'+databaseFile;
+ return fs.existsSync(safe(file))?databaseScripts(read(file),safe):new Map();
+}
+function checkTaskSQL(list){
+ const sqlFiles=new Set();
+ for(const module of new Set(list.flatMap(t=>t.modules))){
+  for(const file of inputFiles(module)){
+   if(/\.sql$/i.test(file))sqlFiles.add(path.relative(root,safe(file)).split(path.sep).join('/'));
+  }
+ }
+ if(sqlFiles.size)checkImplementation(sqlFiles,approvedScripts(),read,profile==='lite');
+}
+function files(n,base){
+ if(profile==='lite'&&['specify','archive'].includes(n.id))return ['docs/t-flow/current/'+(n.id==='specify'?'prd.md':'archive-report.md')];
+ const paths=n.outputSchemas.flatMap(id=>{
+  const schema=protocol.outputSchemas.find(x=>x.id===id);
+  if(!schema)throw Error('缺少 schema '+id);
+  return schema.artifacts.filter(a=>a.required).flatMap(a=>a.paths);
+ });
+ if(n.id==='design'&&databaseRequired(base||docDir()))paths.push('docs/t-flow/current/'+databaseFile);
+ return paths;
+}
 function contentHash(p){
  if(!p.endsWith('/tasks.json'))return sha(fs.readFileSync(safe(p)));
  return sha(JSON.stringify(json(p).map(({status,...task})=>resultFields(task))));
 }
 function fingerprint(s,id){
- const end=nodes.findIndex(n=>n.id===id),paths=nodes.slice(0,end+1).flatMap(files).map(p=>mapArt(s.changeId,p));
+ const end=nodes.findIndex(n=>n.id===id),paths=nodes.slice(0,end+1).flatMap(n=>files(n,changeDocDir(s.changeId))).map(p=>mapArt(s.changeId,p));
  const ui=changeDocDir(s.changeId)+'/ui.md';
  if(end>=nodes.findIndex(n=>n.id==='ui')&&!s.skipped?.ui&&fs.existsSync(safe(ui)))paths.push(...(parseUiScope(read(ui))?.prototypes||[]));
  return sha(JSON.stringify({changeId:s.changeId,protocol:s.protocolHash,...(id==='archive'?{validation:[...new Set(Object.values(s.validation||{}).flatMap(r=>Object.entries(r.inputs||{}).map(pair=>JSON.stringify(pair))))].sort()}:{}),files:[...new Set(paths)].map(p=>[p,fs.existsSync(safe(p))?contentHash(p):null])}));
@@ -152,7 +180,9 @@ function requirementsFor(s,text=read(docDir()+'/prd.md')){
  return requirements(text,REQ_PATTERN,REQ_COVERAGE && s.schemaVersion>=2);
 }
 function planCoverage(s){
- return mapping(requirementsFor(s),tasks(),safe,s.schemaVersion>=2 && REQ_COVERAGE && REQ_PATTERN==='REQ-\\d+');
+ const list=tasks();
+ checkDatabasePlan(approvedScripts(),list);
+ return mapping(requirementsFor(s),list,safe,s.schemaVersion>=2 && REQ_COVERAGE && REQ_PATTERN==='REQ-\\d+');
 }
 function checkProblems(result){
  if(result.problems.length)throw Error(result.problems.join('；'));
@@ -166,15 +196,17 @@ function contractHash(record){
 function evaluation(s){return resultsFor(s,tasks(),requirementsFor(s),validateRun);}
 // 仅在现有 state.json 保存每个任务/套件的最新结果与输入指纹。
 const INPUT_IGNORES=new Set(['.git','.t-flow','node_modules','target','build','dist','out','coverage','.next','.nuxt','__pycache__','.playwright-cli']);
+function* inputFiles(p){
+ const f=safe(p),stat=fs.statSync(f);
+ if(stat.isDirectory()){
+  if(f===path.resolve(root,docDir()))return;
+  for(const name of fs.readdirSync(f).sort()){
+   if(!INPUT_IGNORES.has(name))yield* inputFiles(p+'/'+name);
+  }
+ }else if(stat.isFile())yield p;
+}
 function inputHash(rel){
- const entries=[];
- function visit(p){
-  const f=safe(p),stat=fs.statSync(f);
-  if(stat.isDirectory()&&p.replace(/\\/g,'/').replace(/^\.\//,'')===docDir())return;
-  if(stat.isDirectory())for(const name of fs.readdirSync(f).sort()){if(!INPUT_IGNORES.has(name))visit(p+'/'+name);}
-  else if(stat.isFile())entries.push([p,contentHash(p)]);
- }
- visit(rel);return sha(JSON.stringify(entries));
+ return sha(JSON.stringify(Array.from(inputFiles(rel),p=>[p,contentHash(p)])));
 }
 function validationRoots(s,task,extraInputs=[],acceptance=[],suite){
  const all=tasks(),related=suite?all.filter(t=>suite.tasks.includes(t.id)):task?[task]:all.filter(t=>t.acceptance.some(ac=>acceptance.includes(ac)));
@@ -217,7 +249,11 @@ function validateRun(result){
  }
  catch(e){throw Error('验证输入已变化或缺失，请重测 '+result.id+' '+e.message);}
 }
-function validateTaskRun(s,id){evaluation(s).requireTask(tasks().find(t=>t.id===id));}
+function validateTaskRun(s,id){
+ const task=tasks().find(t=>t.id===id);
+ checkTaskSQL([task]);
+ evaluation(s).requireTask(task);
+}
 function updateFixResults(s,task,passed,acceptance=task.acceptance){
  const rp=docDir()+'/'+TEST_RESULTS_PATH,report=docDir()+'/test-report.md';
  if(!fs.existsSync(safe(rp)))return;
@@ -245,8 +281,8 @@ function updateFixResults(s,task,passed,acceptance=task.acceptance){
  if(s.completedNodes.includes('verify'))s.completedHashes.verify=fingerprint(s,'verify');
 }
 function futureArtifacts(s){
- const i=nodes.findIndex(n=>n.id===s.currentNode),current=new Set(nodes.slice(0,i+1).flatMap(files));
- return [...new Set(nodes.slice(i+1).flatMap(files))].filter(p=>!current.has(p)).map(p=>mapArt(s.changeId,p));
+ const i=nodes.findIndex(n=>n.id===s.currentNode),current=new Set(nodes.slice(0,i+1).flatMap(n=>files(n,changeDocDir(s.changeId))));
+ return [...new Set(nodes.slice(i+1).flatMap(n=>files(n,changeDocDir(s.changeId))))].filter(p=>!current.has(p)).map(p=>mapArt(s.changeId,p));
 }
 function retainFutureArtifacts(s){
  s.retainedArtifacts=Object.fromEntries(futureArtifacts(s).filter(p=>fs.existsSync(safe(p))).map(p=>[p,contentHash(p)]));
@@ -337,7 +373,7 @@ function metrics(s){
  const base=s.currentNode?docDir():s.archivePath;
  const chars={};
  for(const n of nodes){
-  const paths=files(n).map(p=>p.replace('docs/t-flow/current/',base+'/'));
+  const paths=files(n,base).map(p=>p.replace('docs/t-flow/current/',base+'/'));
   if(n.id!=='execute')chars[n.id]=paths.reduce((sum,p)=>sum+(fs.existsSync(safe(p))?read(p).length:0),0);
  }
  const shared=Object.values(s.validation||{}).filter(r=>r.status==='passed'&&(r.taskIds?.length>1||r.acceptance?.length>1));
@@ -374,19 +410,36 @@ function advanceStage(s){
 }
 function validate(s,id,{approval=true}={}){
  validateStageArtifacts(s);
+ if(s.profile==='lite' && databaseRequired(docDir()))throw Error('表结构变更必须 promote 升级完整模式');
+ if(id==='design' && s.pendingSkip && databaseRequired(docDir()) && cmd!=='approve')throw Error('表结构变更不可跳过 Design');
  if(id==='design'&&s.pendingSkip&&cmd!=='approve'){
   if(s.pendingSkip.fingerprint!==fingerprint(s,'design'))throw Error('跳过 Design 的输入已变化，请重新提出原因并确认');
   if(approval)throw Error('需要用户确认跳过 Design：approve skip-design <用户原文>');
   return;
  }
+ if(s.skipped?.design && databaseRequired(docDir()))throw Error('表结构变更不可跳过 Design，请 reopen design');
  if(s.skipped?.design&&!s.skipped.design.quote)throw Error('跳过 Design 缺少用户确认，请 reopen design');
- const n=node(id);for(const p of files(n).map(pp=>mapArt(s.changeId,pp))){if(p.endsWith('/spec-sync.json')&&!SPEC_REQUIRED&&!fs.existsSync(safe(p)))continue;if(!read(p).trim())throw Error('产物为空 '+p);}
+ const n=node(id);for(const p of files(n).map(pp=>mapArt(s.changeId,pp))){if(p.endsWith('/spec-sync.json')&&!SPEC_REQUIRED&&!fs.existsSync(safe(p)))continue;if(!fs.existsSync(safe(p)))throw Error('缺少产物 '+p);if(!read(p).trim())throw Error('产物为空 '+p);}
  const idx=nodes.findIndex(n=>n.id===id);
- for(const p of [...new Set(nodes.slice(0,idx+1).flatMap(files).map(pp=>mapArt(s.changeId,pp)))])if(fs.existsSync(safe(p)))assertNoSecrets(p,read(p));
+ for(const p of [...new Set(nodes.slice(0,idx+1).flatMap(n=>files(n,changeDocDir(s.changeId))).map(pp=>mapArt(s.changeId,pp)))])if(fs.existsSync(safe(p)))assertNoSecrets(p,read(p));
  if(id==='ui'){uiScope();if(!s.uiSkill?.used)throw Error('请用 ui-use <Skill名> 记录默认或用户指定的设计 Skill');}
  if(id==='specify' && s.schemaVersion>=2)checkProblems(requirementsFor(s));
+ if(id==='design'){
+  const design=read(docDir()+'/design.md');
+  checkDesignSQL(design);
+  if(databaseRequired(docDir())){
+   if(!design.includes(databaseFile))throw Error('design.md 须引用 '+databaseFile);
+   approvedScripts();
+  }
+ }
  if(id==='plan')checkProblems(planCoverage(s));
- if(id==='execute'){const results=evaluation(s);for(const t of tasks()){if(t.status!=='done')throw Error('任务未完成 '+t.id);results.requireTask(t);}}
+ if(id==='execute'){
+  const list=tasks(),pending=list.find(t=>t.status!=='done');
+  if(pending)throw Error('任务未完成 '+pending.id);
+  checkTaskSQL(list);
+  const results=evaluation(s);
+  for(const t of list)results.requireTask(t);
+ }
  if(id==='verify'){validate(s,'execute',{approval:false});const r=testResult(s);validateUiCoverage(s,r);}
  if(id==='archive'){validate(s,'execute',{approval:false});const r=testResult(s);validateUiCoverage(s,r);syncResult(s);}
  if(approval&&APPROVAL_NODES.includes(id)&&s.approvals[id]?.fingerprint!==fingerprint(s,id))throw Error('需要用户确认或确认已失效: '+id);
@@ -452,6 +505,7 @@ function treeManifest(dir){
 function uncontrolledChangeFiles(cid){
  const base=changeDocDir(cid);if(!fs.existsSync(safe(base)))return [];
  const allowed=new Set(protocol.outputSchemas.flatMap(sc=>sc.artifacts).flatMap(a=>a.paths).map(p=>mapArt(cid,p).slice(base.length+1)));
+ allowed.add(databaseFile);
  allowed.add('fix-log.md');
  const ui=base+'/ui.md';
  if(fs.existsSync(safe(ui))){try{for(const p of parseUiScope(read(ui))?.prototypes||[]){const n=path.normalize(p).split(path.sep).join('/');if(n.startsWith(base+'/'))allowed.add(n.slice(base.length+1));}}catch{}}
@@ -519,7 +573,7 @@ function changeSummary(cid){
    tasks:{done:ts.filter(t=>t.status==='done').length,total:ts.length,blocked:ts.filter(t=>t.status==='blocked').length},
    stageProgress:{kind:'artifacts',done:0,total:0},reason:'',next:s.currentNode?'继续 '+s.currentNode:'已完成',updatedAt:s.updatedAt};
   if(!s.currentNode){row.stageProgress={kind:'archive',done:1,total:1};if(fs.existsSync(safe(archiveJournal(cid)))){row.status='archive_pending';row.next='archive（恢复清理）';}return row;}
-  const required=files(node(s.currentNode)).map(p=>mapArt(cid,p)).filter(p=>SPEC_REQUIRED||!p.endsWith('/spec-sync.json'));
+  const required=files(node(s.currentNode),base).map(p=>mapArt(cid,p)).filter(p=>SPEC_REQUIRED||!p.endsWith('/spec-sync.json'));
   row.stageProgress={kind:'artifacts',done:required.filter(p=>fs.existsSync(safe(p))&&read(p).trim()).length,total:required.length};
   if(s.currentNode==='execute')row.stageProgress={kind:'tasks',done:row.tasks.done,total:row.tasks.total};
   if(s.currentNode==='verify'){
@@ -697,7 +751,7 @@ function doctor(){
   if(s.currentNode&&!fs.existsSync(safe(docdir)))problems.push(tag+'currentNode 非空但 '+docdir+' 目录缺失');
   if(!s.currentNode&&fs.existsSync(safe(docdir)))problems.push(tag+'已归档但 '+docdir+' 残留（上次归档清理中断），核实后手动删除');
   const docBase=s.currentNode?docdir:s.archivePath;
-  for(const id of s.completedNodes||[]){if(!nodes.some(n=>n.id===id))continue;for(const p of files(node(id))){const ap=docBase?p.replace(DOC_BASE+'/current/',docBase+'/'):p;if(ap.endsWith('/spec-sync.json')&&!SPEC_REQUIRED&&!fs.existsSync(safe(ap)))continue;if(!fs.existsSync(safe(ap)))problems.push(tag+'已完成节点 '+id+' 缺产物 '+ap);}}
+  for(const id of s.completedNodes||[]){if(!nodes.some(n=>n.id===id))continue;for(const p of files(node(id),docBase)){const ap=docBase?p.replace(DOC_BASE+'/current/',docBase+'/'):p;if(ap.endsWith('/spec-sync.json')&&!SPEC_REQUIRED&&!fs.existsSync(safe(ap)))continue;if(!fs.existsSync(safe(ap)))problems.push(tag+'已完成节点 '+id+' 缺产物 '+ap);}}
   if(hashOk&&s.currentNode){
    for(const id of s.completedNodes||[]){if(!nodes.some(n=>n.id===id))continue;try{if(s.completedHashes?.[id]!==fingerprint(s,id))problems.push(tag+'已完成节点 '+id+' 的产物已变化，需 reopen '+id);}catch(e){problems.push(tag+'节点 '+id+' 指纹计算失败: '+e.message);}}
    for(const id of Object.keys(s.approvals||{})){if(!APPROVAL_NODES.includes(id))continue;try{if(s.approvals[id]?.fingerprint!==fingerprint(s,id))problems.push(tag+'节点 '+id+' 的用户确认已失效，需重新确认');}catch{}}
@@ -814,7 +868,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
    if(s.protocolHash===protocolHash())throw Error('协议未变化，无需迁移');
   const absent=[];
   const docBase=s.currentNode?changeDocDir(s.changeId):s.archivePath;
-  for(const id of s.completedNodes||[]){if(!nodes.some(n=>n.id===id))continue;for(const p of files(node(id))){const ap=docBase?p.replace(DOC_BASE+'/current/',docBase+'/'):p;if(ap.endsWith('/spec-sync.json')&&!SPEC_REQUIRED&&!fs.existsSync(safe(ap)))continue;if(!fs.existsSync(safe(ap))||!read(ap).trim())absent.push(ap);}}
+  for(const id of s.completedNodes||[]){if(!nodes.some(n=>n.id===id))continue;for(const p of files(node(id),docBase)){const ap=docBase?p.replace(DOC_BASE+'/current/',docBase+'/'):p;if(ap.endsWith('/spec-sync.json')&&!SPEC_REQUIRED&&!fs.existsSync(safe(ap)))continue;if(!fs.existsSync(safe(ap))||!read(ap).trim())absent.push(ap);}}
   if(!preview&&absent.length)throw Error('产物缺失或为空 '+absent.join(', ')+'，修复后重新 migrate');
   // 先使用旧协议指纹检查原有绑定，避免迁移替改动过的产物重新背书。
   if(s.currentNode){
@@ -865,7 +919,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
    if(!s.currentNode)throw Error('变更已归档');
    console.log('# handoff '+s.changeId+' @ '+s.currentNode);
    const idx=nodes.findIndex(n=>n.id===s.currentNode);
-   for(const p of [...new Set(nodes.slice(0,idx+1).flatMap(files).map(pp=>mapArt(s.changeId,pp)))])console.log('- '+p+' '+(fs.existsSync(safe(p))?contentHash(p):'MISSING'));
+   for(const p of [...new Set(nodes.slice(0,idx+1).flatMap(n=>files(n,changeDocDir(s.changeId))).map(pp=>mapArt(s.changeId,pp)))])console.log('- '+p+' '+(fs.existsSync(safe(p))?contentHash(p):'MISSING'));
   }
   else if(cmd==='promote'){
    validateStageArtifacts(s);
@@ -897,6 +951,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
      if(!s.fullTest||!quote?.trim())throw Error('先提交带 --full <原因> 的具体测试命令，收到用户确认后记录原文');
      s.fullTest.quote=quote.trim();save(s,'approve full-test');print(s);
     }else if(arg==='skip-design'){
+     if(databaseRequired(docDir()))throw Error('表结构变更不可跳过 Design');
      if(s.currentNode!=='design'||!s.pendingSkip||!quote?.trim())throw Error('先 skip design <原因> 展示跳过理由，收到用户确认后 approve skip-design <用户原文>');
      if(s.pendingSkip.fingerprint!==fingerprint(s,'design'))throw Error('跳过 Design 的输入已变化，请重新提出原因并确认');
      (s.skipped=s.skipped||{}).design={reason:s.pendingSkip.reason,quote:quote.trim(),at:new Date().toISOString()};
@@ -920,6 +975,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     if(arg!==s.currentNode)throw Error('只能跳过当前节点 '+s.currentNode);
     if(!value?.trim())throw Error('skip 必须记录原因');
     if(arg==='design'){
+     if(databaseRequired(docDir()))throw Error('表结构变更不可跳过 Design');
      s.pendingSkip={reason:value.trim(),fingerprint:fingerprint(s,'design')};save(s,'request skip design');
      console.log('ARTIFACTS_READY: 等待用户确认跳过 Design，收到确认后 approve skip-design <用户原文>');print(s);
     }else{
@@ -984,9 +1040,17 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     let contractsValid=false;try{contractsValid=contractsUnchanged();}catch{}
     const inputs=contractsValid?inputSnapshot(roots):s.validation[keys[0]].inputs;
     const inputsPresent=[...extraInputs,...linkedTasks.filter(t=>taskIds.includes(t.id)).flatMap(t=>t.modules)].every(p=>fs.existsSync(safe(p)));
+    let sqlError;
+    if(contractsValid&&inputsPresent&&repairPassed){
+     try{
+      checkTaskSQL(linkedTasks.filter(t=>taskIds.includes(t.id)));
+      for(const file of extraInputs)if(/\.sql$/i.test(file))checkSQL(read(file),file);
+     }
+     catch(e){sqlError=e.message;}
+    }
     const remaining=timeoutMs-(Date.now()-started);
     const scopeValid=!!fullReason||!broadTestCommand(scopeCommand);
-    const r=repairPassed&&contractsValid&&inputsPresent&&scopeValid&&remaining>0?spawnSync(cmdArgs[0],cmdArgs.slice(1),{cwd:root,env:runEnv,encoding:'utf8',timeout:remaining,maxBuffer:64*1024*1024}):{status:1};
+    const r=!sqlError&&repairPassed&&contractsValid&&inputsPresent&&scopeValid&&remaining>0?spawnSync(cmdArgs[0],cmdArgs.slice(1),{cwd:root,env:runEnv,encoding:'utf8',timeout:remaining,maxBuffer:64*1024*1024}):{status:1};
     const durationMs=Date.now()-started;
     const out=(r.stdout||'')+'\n'+(r.stderr||''),repairOut=(repaired?.stdout||'')+'\n'+(repaired?.stderr||''),outputSecrets=secretFindings(out+'\n'+repairOut);
     // 断言：退出码 0 且全部 --expect 模式命中、输出量达标，才算 passed。
@@ -1013,7 +1077,7 @@ Spec 合并目标前缀: ${SPEC_PREFIX}（protocol config 可改；无正式 Spe
     if(!ok&&!outputSecrets.length){
      console.error('DIAGNOSTIC: '+JSON.stringify({id:arg,type:failure.type,acceptance,repeat:failure.repeat,
        next:failure.repeat>1?'停止重复执行，检查根因':undefined}));
-     const detail=[repaired?.error?.message,r.error?.message,!contractsValid?'修复改变了工作流文档或状态；停止快速修复，回到对应阶段重新确认':'',!scopeValid?'修复后测试命令范围扩大；请先申请全量确认':'',!inputsPresent?'修复后验证输入缺失，请检查任务实现范围':'',!inputsUnchanged?'验证期间输入发生变化，请重测':'',bodyLen<minOutput?'输出长度未达到要求':'',repairOut.trim(),out.trim()].filter(Boolean).join('\n');
+     const detail=[sqlError,repaired?.error?.message,r.error?.message,!contractsValid?'修复改变了工作流文档或状态；停止快速修复，回到对应阶段重新确认':'',!scopeValid?'修复后测试命令范围扩大；请先申请全量确认':'',!inputsPresent?'修复后验证输入缺失，请检查任务实现范围':'',!inputsUnchanged?'验证期间输入发生变化，请重测':'',bodyLen<minOutput?'输出长度未达到要求':'',repairOut.trim(),out.trim()].filter(Boolean).join('\n');
      console.error('FAILURE_DETAIL:\n'+(failure.repeat>1?'重复失败，检查根因':detail.slice(-4000)));
     }
     if(outputSecrets.length)console.error('SECRET_OUTPUT_BLOCKED: 输出包含疑似凭证，仅显示规则名: '+outputSecrets.join(', '));
